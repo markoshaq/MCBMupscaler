@@ -24,7 +24,8 @@ Output is `book.4x.cbz` next to the input unless `-o` is given.
 ## Notes
 
 - .cbz works out of the box. .cbr needs one extractor on PATH:
-  `unar`, `unrar`, `7z`, or `tar` (macOS and Windows already ship `tar`).
+  `unar`, `unrar`, `rar`, `7z`, `bsdtar`, or `tar`
+  (macOS and Windows already ship `tar`).
 - NVIDIA: PyPI's `torch` is CPU only. For GPU speed install torch from the
   PyTorch index first:
   `pip install torch --index-url https://download.pytorch.org/whl/cu126`

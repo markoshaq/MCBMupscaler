@@ -1,0 +1,98 @@
+# AGENTS.md
+
+## What this is
+
+`mangaupscale.py`: a single-file CLI that upscales every page of a `.cbz`
+or `.cbr` 4x with the IllustrationJaNai V3 detail model through spandrel.
+Runs on CUDA, Apple Silicon (MPS), or CPU. Companion project to the
+MCBMreader comic reader.
+
+## Run it
+
+```bash
+cd /Users/marko/MCBMupscaler
+uv run mangaupscale.py book.cbz
+uv run mangaupscale.py book.cbr -o out.cbz
+```
+
+Or with pip: `pip install -r requirements.txt` then
+`python mangaupscale.py book.cbz`.
+
+The model file must sit in `models/` (gitignored):
+`4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
+
+`.cbr` input needs one extractor on PATH: `unar`, `unrar`, `rar`, `7z`,
+`bsdtar`, or `tar` (macOS and Windows already ship `tar`).
+
+## Files
+
+- `mangaupscale.py` - everything: arg parsing, archive in/out, tiled GPU
+  upscale, rich progress display
+- `requirements.txt` - pip fallback deps; the script also carries PEP 723
+  inline metadata so `uv run` resolves deps without a project file
+- `models/` - gitignored, holds the safetensors weights
+- `.venv/` - gitignored uv environment
+
+## How it works
+
+- Magic bytes decide zip vs rar; extensions can lie.
+- Zip pages are read lazily from the archive; rar is extracted to a temp
+  dir first, then cleaned up.
+- Upscale runs in tiles (TILE/MARGIN/BATCH) to bound GPU memory. fp16 is
+  probed with a random tensor and falls back to fp32 if it produces NaN.
+- Output pages: png stays png, everything else becomes jpg q95, written
+  ZIP_STORED into a `.partial` file that is renamed on success, so a
+  crash never leaves a truncated cbz looking finished.
+- One encode stays in flight on a single-thread pool so zip writes
+  overlap the next page's decode without hoarding tensors.
+- Non-image files in the input (ComicInfo.xml etc.) pass through to the
+  output unchanged.
+
+## Conventions
+
+- Python 3.9+. Stdlib plus torch, spandrel, pillow, numpy, rich. No other
+  deps.
+- Keep it one file unless it genuinely outgrows ~600 lines.
+- All user-facing output goes through the rich `console`; escape dynamic
+  strings with `rich.markup.escape`.
+- Match the existing style: compact, type hints on signatures, docstrings
+  only where behavior is non-obvious.
+
+## Testing
+
+- `python3 -m py_compile mangaupscale.py` for syntax.
+- Real runs need the model file and a sample cbz/cbr. Verify the output
+  opens in the reader.
+
+## Writing rules (docs, comments, commit messages, CLI copy)
+
+No AI slop. Specifically:
+
+- No em dashes or en dashes, ever, in anything: docs, comments, commit messages, CLI output, README. Use commas, colons, or periods.
+- No buzzwords or marketing adjectives: "seamless", "robust", "leverage", "elevate", "cutting-edge", "powerful", "blazing". Say what it actually does.
+- No filler: "It's important to note", "In today's world", "Whether you're X or Y", "Buckle up".
+- No exclamation marks.
+- Short sentences. Concrete verbs. If a word adds nothing, cut it.
+- Don't narrate code in comments. Explain intent only when non-obvious.
+- Match the user's voice: direct, lowercase-tolerant, no fluff.
+
+## Git
+
+- Repo: `github.com/markoshaq/mangaupscale` (private).
+- Do not commit, push, tag, or open PRs unless explicitly asked.
+- Commit messages: short imperative subject, no trailers, no boilerplate.
+- NEVER add AI attribution: no "Generated with", "Co-Authored-By", tool or model names, or bot identities in commits, tags, PRs, or code comments.
+
+<!-- antislop:start -->
+## antislop
+For UI, copy, people, mobile layout, or code comments work, read `~/.config/devin/skills/antislop/SKILL.md` (core) and then the skill for the task:
+- UI / visual: `~/.config/devin/skills/antislop-ui/SKILL.md`
+- Copy & text: `~/.config/devin/skills/antislop-copywriting/SKILL.md`
+- People: `~/.config/devin/skills/antislop-human/SKILL.md`
+- Mobile / responsive: `~/.config/devin/skills/antislop-layoutmobile/SKILL.md`
+- Code comments: `~/.config/devin/skills/antislop-code/SKILL.md`
+Before starting, follow the core's "Two Usage Modes" section in strict order: explicit session instruction first, then global preference, then ask. A session instruction always wins. For a resolved mode, say `antislop active: <mode> (session override).` or `antislop active: <mode> (global preference).` once before presenting findings or making edits, using the actual mode and source. Acknowledging the user's request without naming the source does not replace this notice.
+Only an explicit choice of antislop during or after selects a session mode. A request to review, audit, or avoid file edits does not select a mode; read the global preference in that case. Another skill's mode does not select antislop's mode.
+If the mode is unresolved, ask during/after and end the response; wait for the answer before any UI review, planning, or concept. For read-only tasks, put the active-mode notice only at the start of the final answer, never in progress messages. For editing tasks, announce before the first edit and omit it from the final answer.
+To update antislop later: download `antislop.md` again, or run `npx antislop-ai --update` if it was installed as skill folders.
+<!-- antislop:end -->
