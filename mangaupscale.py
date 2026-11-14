@@ -20,20 +20,21 @@ Uses CUDA, Apple Silicon (MPS), or CPU, whichever is available.
 
 import os
 
+# MPS gets the full memory budget and falls back to CPU for ops it lacks
 os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import argparse
 import io
 import re
-import threading
-from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 import numpy as np
@@ -56,6 +57,7 @@ JUNK_NAMES = {".DS_Store", "Thumbs.db", "ehthumbs.db", "desktop.ini"}
 MODEL_FILE = "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors"
 SEC_PER_PAGE = 33  # rough estimate on this machine
 
+# tile edge, halo margin, tiles per batch, jpeg quality
 TILE, MARGIN, BATCH, QUALITY = 256, 0, 4, 95
 
 console = Console()
@@ -105,6 +107,8 @@ def pad_to_size(t: torch.Tensor, th: int, tw: int) -> torch.Tensor:
     ph, pw = max(0, th - h), max(0, tw - w)
     if not (ph or pw):
         return t
+    # reflect only works when the pad is smaller than the axis; past that
+    # it wraps visibly, so big pads get replicate instead
     if ph <= h - 1 and pw <= w - 1:
         return F.pad(t, (0, pw, 0, ph), mode="reflect")
     return F.pad(t, (0, pw, 0, ph), mode="replicate")
@@ -151,6 +155,7 @@ def upscale_tensor(x: torch.Tensor, desc, tile: int, margin: int, batch_size: in
 
 
 def tensor_to_pil(t: torch.Tensor) -> Image.Image:
+    # fp16 overflow can leak nan/inf into the array; clip keeps pixels sane
     a = t.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0
     a = np.nan_to_num(a, nan=0.0, posinf=255.0, neginf=0.0)
     a = a.clip(0, 255).round().astype(np.uint8)
@@ -163,6 +168,8 @@ def tensor_to_pil(t: torch.Tensor) -> Image.Image:
 
 
 def encode_page(img: Image.Image, name: str) -> tuple[str, bytes]:
+    # png keeps its lossless form; everything else becomes jpg because
+    # every reader handles it
     buf = io.BytesIO()
     ext = PurePosixPath(name).suffix.lower()
     if ext == ".png":
@@ -273,6 +280,7 @@ def main():
     p.add_argument("input", nargs="?", help="input .cbz or .cbr")
     p.add_argument("-filepath", "--filepath", help="input .cbz or .cbr")
     p.add_argument("-o", "--output", help="output .cbz path")
+    # some launchers hand the path over with a '-/' or '-~' prefix
     argv = [a[1:] if a.startswith(("-/", "-~")) else a for a in sys.argv[1:]]
     args, rest = p.parse_known_args(argv)
     if rest:
@@ -434,6 +442,8 @@ def main():
                     scale = model_desc.scale
                     pending.append(pool.submit(store, tensor_to_pil(y), name))
                     del y
+                    # at most one encode stays in flight: the zip write
+                    # overlaps the next decode without hoarding tensors
                     while len(pending) > 1:
                         pending.pop(0).result()
 
