@@ -1,0 +1,5 @@
+torch>=2.1
+spandrel>=0.4
+pillow>=10
+numpy>=1.26
+rich>=13
