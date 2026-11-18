@@ -4,4 +4,5 @@ models/
 *.cbz
 *.cbr
 *.partial
+*.staging/
 .DS_Store

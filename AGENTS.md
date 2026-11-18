@@ -2,8 +2,9 @@
 
 ## What this is
 
-`mangaupscale.py`: a single-file CLI that upscales every page of a `.cbz`
-or `.cbr` 4x with the IllustrationJaNai V3 detail model through spandrel.
+`mangaupscale.py`: a single-file CLI that upscales every page of a comic
+archive (.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz) 4x with the
+IllustrationJaNai V3 detail model through spandrel.
 Runs on CUDA, Apple Silicon (MPS), or CPU. Companion project to the
 MCBMreader comic reader.
 
@@ -13,6 +14,7 @@ MCBMreader comic reader.
 cd /Users/marko/MCBMupscaler
 uv run mangaupscale.py book.cbz
 uv run mangaupscale.py book.cbr -o out.cbz
+uv run mangaupscale.py ./folder/   # every archive inside, in name order
 ```
 
 Or with pip: `pip install -r requirements.txt` then
@@ -21,13 +23,15 @@ Or with pip: `pip install -r requirements.txt` then
 The model file must sit in `models/` (gitignored):
 `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
 
-`.cbr` input needs one extractor on PATH: `unar`, `unrar`, `rar`, `7z`,
-`bsdtar`, or `tar` (macOS and Windows already ship `tar`).
+`.rar`/`.7z`/`.tar`/`.gz` input needs one extractor on PATH: `unar`,
+`unrar`, `rar`, `7z`, `bsdtar`, or `tar` (macOS and Windows already ship
+`tar`). Encrypted rar/7z get the password via `--password` flag
+passthrough.
 
 ## Files
 
-- `mangaupscale.py` - everything: arg parsing, archive in/out, tiled GPU
-  upscale, rich progress display
+- `mangaupscale.py` - everything: arg parsing, archive in/out, staged
+  tiled GPU upscale, rich progress display
 - `requirements.txt` - pip fallback deps; the script also carries PEP 723
   inline metadata so `uv run` resolves deps without a project file
 - `models/` - gitignored, holds the safetensors weights
@@ -35,18 +39,50 @@ The model file must sit in `models/` (gitignored):
 
 ## How it works
 
-- Magic bytes decide zip vs rar; extensions can lie.
-- Zip pages are read lazily from the archive; rar is extracted to a temp
-  dir first, then cleaned up.
-- Upscale runs in tiles (TILE/MARGIN/BATCH) to bound GPU memory. fp16 is
-  probed with a random tensor and falls back to fp32 if it produces NaN.
-- Output pages: png stays png, everything else becomes jpg q95, written
-  ZIP_STORED into a `.partial` file that is renamed on success, so a
-  crash never leaves a truncated cbz looking finished.
-- One encode stays in flight on a single-thread pool so zip writes
-  overlap the next page's decode without hoarding tensors.
+- Magic bytes decide zip vs extractor path vs reject; extensions can lie.
+  Zip pages are read lazily from the archive in central-directory order;
+  rar/7z/tar/gz are extracted to a temp dir first, then cleaned up.
+- Upscale runs in tiles (TILE/MARGIN/BATCH) to bound GPU memory and
+  assembles into a preallocated uint8 numpy array, so host memory stays
+  bounded too. fp16 is probed with a random tensor and falls back to
+  fp32 if it produces NaN.
+- Upscaled pages are staged as files in `<output>.staging/` with a
+  `manifest.jsonl` index, then zipped in one pass into a `.partial`
+  file renamed on success. A crash keeps the staging dir; rerunning
+  the same command resumes where it left off (`--fresh` restarts).
+- One encode stays in flight on a single-thread pool and the next
+  page's decode runs on a second thread, so neither stalls the GPU.
+  PIL conversion and encoding happen inside the pool thread.
 - Non-image files in the input (ComicInfo.xml etc.) pass through to the
-  output unchanged.
+  output unchanged. PNG pages stay lossless unless `--jpeg-png`.
+- A folder input queues every archive inside in natural name order
+  (`JobError` skips bad ones). Finished `<name>.4x.cbz` outputs are
+  detected by zip entry count and skipped on rerun.
+- The main process is a supervisor and never touches the GPU.
+  `supervise()` runs each input in a `--worker` subprocess (`run()`).
+  MPS has returned NaN partway through long runs on pages that upscale
+  cleanly in a new process, so a worker that sees non-finite output
+  after good pages, or slows past 4x its best batch time, flushes its
+  staged pages and exits `EXIT_RESTART`; the supervisor starts a new
+  one, which resumes from staging. Non-finite on a worker's first page
+  is the page itself: `rescue()` tries fp32, then cpu, then the page
+  is copied as-is, and the worker restarts to drop the extra models.
+  Do not keep fallback models loaded: on an 8 GB machine that swapped
+  the run to a standstill.
+- A worker that dies another way (exception, killed for memory) is
+  restarted too, unless two in a row stage nothing new.
+- The manifest head (`stage_head()`) holds file name, size, page
+  count, model name and the settings that change output. A mismatch
+  is a `JobError`, never a silent wipe; only `--fresh` discards staged
+  pages. `--dry-run` must not write to the staging dir. Skipped
+  unreadable pages are recorded with `"file": null` so the manifest
+  stays contiguous for resume.
+- Ctrl-C reaches supervisor and worker; the supervisor kills a worker
+  that has not exited within 5s. `--bench` and `--bench-sec` are
+  internal: the batch time is measured once in a throwaway process and
+  handed to workers.
+- Free disk space is checked against staged output before zipping and
+  projected in-loop, so ENOSPC mid-run is unlikely.
 
 ## Conventions
 

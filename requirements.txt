@@ -1,5 +1,5 @@
-torch>=2.1
-spandrel>=0.4
-pillow>=10
-numpy>=1.26
-rich>=13
+torch>=2.1,<3
+spandrel>=0.4,<1
+pillow>=10,<13
+numpy>=1.26,<3
+rich>=13,<15

@@ -2,17 +2,17 @@
 # /// script
 # requires-python = ">=3.9"
 # dependencies = [
-#   "torch",
-#   "spandrel>=0.4",
-#   "pillow>=10",
-#   "numpy",
-#   "rich",
+#   "torch>=2.1,<3",
+#   "spandrel>=0.4,<1",
+#   "pillow>=10,<13",
+#   "numpy>=1.26,<3",
+#   "rich>=13,<15",
 # ]
 # ///
-"""Upscale every page in a .cbz/.cbr with 4x IllustrationJaNai V3 detail.
+"""Upscale every page in a comic archive with 4x IllustrationJaNai V3 detail.
 
   ./mangaupscale.py book.cbz
-  ./mangaupscale.py -filepath book.cbr -o out.cbz
+  ./mangaupscale.py book.cbr -o out.cbz
 
 Output is a .cbz next to the input unless -o is given.
 Uses CUDA, Apple Silicon (MPS), or CPU, whichever is available.
@@ -26,25 +26,40 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import argparse
 import io
+import json
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
-import numpy as np
-import torch
-import torch.nn.functional as F
-from PIL import Image, ImageOps
-from spandrel import ModelLoader
-from rich.cells import cell_len
-from rich.console import Console
-from rich.markup import escape
+try:
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from PIL import Image, ImageOps
+    from spandrel import ModelLoader
+    from rich.cells import cell_len
+    from rich.console import Console
+    from rich.markup import escape
+except ImportError:
+    # ./mangaupscale.py uses the system python; deps live in uv's env,
+    # so hand the run over when they are missing
+    uv = shutil.which("uv")
+    if uv:
+        cmd = [uv, "run", os.path.abspath(__file__), *sys.argv[1:]]
+        if os.name == "posix":
+            # replace this process, so ctrl-c has no extra parent to confuse
+            os.execv(uv, cmd)
+        try:
+            sys.exit(subprocess.call(cmd))
+        except KeyboardInterrupt:
+            sys.exit(130)
+    raise
 
 Image.MAX_IMAGE_PIXELS = 1_000_000_000  # real scans are big; still bounded
 
@@ -53,15 +68,25 @@ MODEL_DIR = ROOT / "models"
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 JUNK_NAMES = {".DS_Store", "Thumbs.db", "ehthumbs.db", "desktop.ini"}
+ARCHIVE_SUFFIXES = {".cbz", ".cbr", ".cb7", ".cbt", ".zip", ".rar",
+                    ".7z", ".tar", ".gz", ".tgz"}
 
 MODEL_FILE = "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors"
-SEC_PER_PAGE = 33  # rough estimate on this machine
+SEC_PER_PAGE = 33  # fallback ETA if the pre-run benchmark can't run
 
 # tile edge, halo margin, tiles per batch, jpeg quality
-TILE, MARGIN, BATCH, QUALITY = 256, 0, 4, 95
+TILE, MARGIN, BATCH, QUALITY = 256, 8, 4, 95
 
 console = Console()
 _loader = ModelLoader()
+_model_desc = None
+_bench_sec = None
+
+# worker exit codes the supervisor acts on
+EXIT_RESTART = 75  # resume this input in a fresh process
+EXIT_DISK = 28     # out of disk: stop the whole queue
+EXIT_CRASH = 70    # unexpected error: retried while workers make progress
+MAX_RESTARTS = 200
 
 
 def size_multiple(desc) -> int:
@@ -114,12 +139,23 @@ def pad_to_size(t: torch.Tensor, th: int, tw: int) -> torch.Tensor:
     return F.pad(t, (0, pw, 0, ph), mode="replicate")
 
 
-def upscale_tensor(x: torch.Tensor, desc, tile: int, margin: int, batch_size: int) -> torch.Tensor:
-    """x: 1xCxHxW float tensor in [0,1] on device. Returns upscaled tensor."""
+class Fp16Overflow(Exception):
+    """Model produced NaN/inf for a page."""
+
+
+class Restart(Exception):
+    """Staged pages are flushed; a fresh worker should resume this input."""
+
+
+def upscale_tensor(x: torch.Tensor, desc, tile: int, margin: int,
+                   batch_size: int) -> np.ndarray:
+    """x: 1xCxHxW float tensor in [0,1] on device. Returns a uint8 HWC
+    ndarray of the full 4x raster: the frame can be many GB, so tiles are
+    converted and copied to host one batch at a time instead of materializing
+    a full-size tensor."""
     scale = desc.scale
     _, _, H, W = x.shape
-    out = torch.zeros(1, desc.output_channels, H * scale, W * scale,
-                      device=x.device, dtype=x.dtype)
+    out = np.zeros((H * scale, W * scale, desc.output_channels), np.uint8)
 
     jobs = []
     for y0 in range(0, H, tile):
@@ -129,50 +165,54 @@ def upscale_tensor(x: torch.Tensor, desc, tile: int, margin: int, batch_size: in
             fx1, fy1 = min(W, x1 + margin), min(H, y1 + margin)
             jobs.append((fx0, fy0, fx1, fy1, x0, y0, x1, y1))
 
-    # Every batch is padded to one fixed shape, so MPS compiles a single
-    # graph per page instead of a new one for each edge-tile shape.
+    # Tiles are padded to one spatial shape; a short last batch only adds a
+    # few distinct batch sizes, which MPS caches after the first pages.
     ptile = tile + 2 * margin
     ptile += (-ptile) % size_multiple(desc)
 
     with torch.inference_mode():
         for i in range(0, len(jobs), batch_size):
             chunk = jobs[i : i + batch_size]
-            real = len(chunk)
-            # Pad the last chunk to a full batch so its shape never differs.
-            chunk += [chunk[-1]] * (batch_size - real)
             batch = torch.cat(
                 [pad_to_size(x[:, :, j[1] : j[3], j[0] : j[2]], ptile, ptile)
                  for j in chunk], dim=0
             )
-            y = desc.model(batch).clamp_(0, 1)
-            for k, j in enumerate(chunk[:real]):
+            y = desc.model(batch)
+            if not bool(torch.isfinite(y).all()):
+                raise Fp16Overflow
+            y.clamp_(0, 1)
+            for k, j in enumerate(chunk):
                 fx0, fy0, _, _, x0, y0, x1, y1 = j
                 oy, ox = (y0 - fy0) * scale, (x0 - fx0) * scale
-                out[:, :, y0 * scale : y1 * scale, x0 * scale : x1 * scale] = y[
-                    k : k + 1, :, oy : oy + (y1 - y0) * scale, ox : ox + (x1 - x0) * scale
-                ]
+                t = y[k, :, oy : oy + (y1 - y0) * scale,
+                        ox : ox + (x1 - x0) * scale]
+                # non-inplace: .float() aliases y when the model is fp32
+                t = t.float().mul(255).round().to(torch.uint8)
+                out[y0 * scale : y1 * scale, x0 * scale : x1 * scale] = \
+                    t.permute(1, 2, 0).cpu().numpy()
     return out
 
 
-def tensor_to_pil(t: torch.Tensor) -> Image.Image:
-    # fp16 overflow can leak nan/inf into the array; clip keeps pixels sane
-    a = t.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0
-    a = np.nan_to_num(a, nan=0.0, posinf=255.0, neginf=0.0)
-    a = a.clip(0, 255).round().astype(np.uint8)
+def array_to_pil(a: np.ndarray) -> Image.Image:
     c = a.shape[2]
+    if c == 1:
+        return Image.fromarray(a[:, :, 0], "L")
     if c == 4:
         return Image.fromarray(a, "RGBA").convert("RGB")
-    if c < 3:
-        return Image.fromarray(a[:, :, 0], "L")
-    return Image.fromarray(a[:, :, :3])
+    if c == 3:
+        return Image.fromarray(a)
+    rgb = np.zeros(a.shape[:2] + (3,), np.uint8)
+    rgb[:, :, : min(3, c)] = a[:, :, : min(3, c)]
+    return Image.fromarray(rgb)
 
 
-def encode_page(img: Image.Image, name: str) -> tuple[str, bytes]:
-    # png keeps its lossless form; everything else becomes jpg because
-    # every reader handles it
+def encode_page(img: Image.Image, name: str, quality: int = QUALITY,
+                jpeg_png: bool = False) -> tuple[str, bytes]:
+    # png keeps its lossless form unless --jpeg-png; everything else becomes
+    # jpg because every reader handles it
     buf = io.BytesIO()
     ext = PurePosixPath(name).suffix.lower()
-    if ext == ".png":
+    if ext == ".png" and not jpeg_png:
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")
         img.save(buf, "PNG")
@@ -180,11 +220,21 @@ def encode_page(img: Image.Image, name: str) -> tuple[str, bytes]:
     out_name = name if ext in (".jpg", ".jpeg") else str(PurePosixPath(name).with_suffix(".jpg"))
     if img.mode != "RGB":
         img = img.convert("RGB")
-    img.save(buf, "JPEG", quality=QUALITY, subsampling=0)
+    img.save(buf, "JPEG", quality=quality, subsampling=0)
     return out_name, buf.getvalue()
 
 
-def device() -> torch.device:
+def device(choice: str = "auto") -> torch.device:
+    if choice == "cpu":
+        return torch.device("cpu")
+    if choice == "mps":
+        if not torch.backends.mps.is_available():
+            die("mps requested but not available")
+        return torch.device("mps")
+    if choice == "cuda":
+        if not torch.cuda.is_available():
+            die("cuda requested but not available")
+        return torch.device("cuda")
     if torch.cuda.is_available():  # NVIDIA or AMD ROCm (both expose as cuda)
         return torch.device("cuda")
     if torch.backends.mps.is_available():
@@ -196,24 +246,53 @@ def natkey(s: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
 
 
-def rar_cmd(tool: str, exe: str, tmp: str, src: str) -> list:
+def parse_pages(spec: str):
+    """'10-20' or '7' -> (lo, hi), 1-based inclusive page range."""
+    if "-" in spec:
+        a, _, b = spec.partition("-")
+        lo = int(a) if a else 1
+        hi = int(b) if b else 10**9
+    else:
+        lo = hi = int(spec)
+    if lo < 1 or hi < lo:
+        raise ValueError
+    return lo, hi
+
+
+def extract_cmd(tool: str, exe: str, tmp: str, src: str,
+                password: str = None) -> list:
     if tool == "unar":
-        return [exe, "-quiet", "-f", "-o", tmp, "-D", src]
+        cmd = [exe, "-quiet", "-f", "-o", tmp, "-D", src]
+        if password:
+            cmd += ["-password", password]
+        return cmd
     if tool in ("unrar", "rar"):
-        return [exe, "x", "-o+", "-idq", "-y", src, tmp + os.sep]
+        cmd = [exe, "x", "-o+", "-idq", "-y"]
+        if password:
+            cmd.append(f"-p{password}")
+        return cmd + [src, tmp + os.sep]
     if tool == "7z":
-        return [exe, "x", f"-o{tmp}", "-y", "-bso0", "-bsp0", src]
-    return [exe, "-xf", src, "-C", tmp]  # bsdtar or tar (libarchive reads rar)
+        cmd = [exe, "x", f"-o{tmp}", "-y", "-bso0", "-bsp0"]
+        if password:
+            cmd.append(f"-p{password}")
+        return cmd + [src]
+    if tool == "bsdtar":
+        cmd = [exe, "-xf", src, "-C", tmp]
+        if password:
+            cmd += ["--passphrase", password]
+        return cmd
+    return [exe, "-xf", src, "-C", tmp]  # tar: no password support
 
 
-def extract_rar(src: str, tmp: str):
-    """Extract a rar archive into tmp; needs unar, unrar, 7-Zip, or bsdtar."""
+def extract_archive(src: str, tmp: str, password: str = None):
+    """Extract a rar/7z/tar/gz archive into tmp via external extractors."""
     for tool in ("unar", "unrar", "rar", "7z", "bsdtar", "tar"):
         exe = shutil.which(tool)
         if not exe:
             continue
         try:
-            ok = subprocess.run(rar_cmd(tool, exe, tmp, src), capture_output=True,
+            ok = subprocess.run(extract_cmd(tool, exe, tmp, src, password),
+                                capture_output=True,
                                 stdin=subprocess.DEVNULL, timeout=1800).returncode == 0
         except subprocess.TimeoutExpired:
             ok = False
@@ -221,7 +300,9 @@ def extract_rar(src: str, tmp: str):
             return
         for p in Path(tmp).iterdir():  # clear partial files before next tool
             shutil.rmtree(p) if p.is_dir() else p.unlink()
-    die("could not extract rar archive (install unar, unrar, or 7-Zip)")
+    why = "wrong password?" if password else "encrypted? try --password"
+    raise JobError(
+        f"could not extract archive with unar, unrar, rar, 7z, bsdtar, or tar ({why})")
 
 
 def arcname(name: str) -> str:
@@ -241,8 +322,11 @@ def is_safe(name: str) -> bool:
     return bool(name) and not p.is_absolute() and ".." not in p.parts
 
 
-def collect_rar_pages(tmp: str):
-    """(page list, passthrough files) after extraction, natural-sorted."""
+def collect_extracted_pages(tmp: str):
+    """(page list, passthrough files) after extraction.
+
+    Extraction loses the archive's stored order, so natkey is the stable
+    fallback here; zip input keeps central-directory order instead."""
     root = Path(tmp)
     kids = [p for p in root.iterdir()]
     if len(kids) == 1 and kids[0].is_dir() and kids[0].name != "__MACOSX":
@@ -258,13 +342,149 @@ def collect_rar_pages(tmp: str):
     return pages, extra
 
 
-def die(msg: str):
+def die(msg: str, code: int = 1):
     console.print(f"[red]{escape(msg)}[/]")
-    sys.exit(1)
+    sys.exit(code)
+
+
+class JobError(Exception):
+    """One input failed; a folder run reports it and moves to the next."""
+
+
+def output_complete(dst: str, want: int) -> bool:
+    """True when dst already holds a finished cbz for this source."""
+    try:
+        with zipfile.ZipFile(dst) as zf:
+            return len(zf.infolist()) == want
+    except Exception:
+        return False
+
+
+def out_path(src, args) -> str:
+    dst = args.output or str(Path(src).with_name(f"{Path(src).stem}.4x.cbz"))
+    suffix = Path(dst).suffix.lower()
+    if suffix not in (".cbz", ".zip"):
+        dst = str(Path(dst).with_suffix(".cbz")) if suffix else dst + ".cbz"
+    return dst
+
+
+def open_input(src, args):
+    """Magic-byte dispatch: zip handle or temp extraction.
+    Returns (zin, tmp, raw_pages, extra, read_page); caller owns cleanup."""
+    with open(src, "rb") as fh:
+        head = fh.read(512)
+    is_zip = head[:2] == b"PK"
+    is_pdf = head[:4] == b"%PDF"
+    extracted = (not is_zip and not is_pdf and
+                 (head.startswith(b"Rar!") or head[:6] == b"7z\xbc\xaf\x27\x1c"
+                  or head[257:262] == b"ustar" or head[:2] == b"\x1f\x8b"))
+    if is_pdf:
+        raise JobError("pdf upscaling is not supported")
+    if not (is_zip or extracted):
+        raise JobError("unrecognized file format")
+
+    pwd = args.password.encode() if args.password else None
+    if extracted:
+        tmp = tempfile.mkdtemp(prefix="mangaupscale-")
+        try:
+            extract_archive(src, tmp, args.password)
+            raw_pages, extra = collect_extracted_pages(tmp)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        return None, tmp, raw_pages, extra, lambda p: Path(p).read_bytes()
+
+    try:
+        zin = zipfile.ZipFile(src)
+    except zipfile.BadZipFile:
+        raise JobError("not a valid zip/cbz")
+    raw_pages, extra = [], []
+    try:
+        for info in zin.infolist():
+            nm = arcname(info.filename)
+            if info.is_dir() or not is_safe(nm) or is_junk(nm):
+                continue
+            (raw_pages if PurePosixPath(nm).suffix.lower() in IMG_EXTS else extra) \
+                .append((nm, info))
+        # infolist() is central-directory order, which is the archive's
+        # stored page order; --pages indexes into it
+        read_page = lambda i: zin.read(i, pwd=pwd)
+    except BaseException:
+        zin.close()
+        raise
+    return zin, None, raw_pages, extra, read_page
+
+
+def stage_head(src, n: int, model_path, args) -> dict:
+    """What a staging dir must match before its pages are reused."""
+    return {"src": Path(src).name, "size": Path(src).stat().st_size, "n": n,
+            "model": Path(model_path).name, "quality": args.quality,
+            "pages": args.pages, "margin": args.margin,
+            "jpeg_png": args.jpeg_png}
+
+
+def staged_pages(stage_dir: Path, want: dict):
+    """(reusable pages, settings that differ) from a staging manifest.
+
+    Names are compared without their folder, so moving the book or this
+    repo keeps the progress. An unreadable manifest counts as empty."""
+    # manifests written before these keys existed ran with the defaults
+    old = {"pages": None, "margin": MARGIN, "jpeg_png": False}
+    try:
+        lines = (stage_dir / "manifest.jsonl").read_text().splitlines()
+        head = json.loads(lines[0])
+        for k in ("src", "model"):
+            head[k] = Path(head[k]).name
+    except Exception:
+        return [], []
+    diff = [k for k, v in want.items() if head.get(k, old.get(k)) != v]
+    if diff:
+        return [], diff
+    kept = []
+    for ln in lines[1:]:
+        try:
+            e = json.loads(ln)
+        except json.JSONDecodeError:
+            break
+        # file is None for a page that was skipped as unreadable
+        if not isinstance(e, dict) or e.get("i") != len(kept) or (
+                e.get("file") and not (stage_dir / e["file"]).exists()):
+            break
+        kept.append(e)
+    return kept, []
+
+
+def staged_count(src, args) -> int:
+    """Manifest lines for an input: how the supervisor sees progress."""
+    try:
+        manifest = Path(out_path(src, args) + ".staging") / "manifest.jsonl"
+        return len(manifest.read_text().splitlines())
+    except OSError:
+        return 0
+
+
+def shared_model(model_path, dev, prefer_fp16):
+    global _model_desc
+    if _model_desc is None:
+        _model_desc = load_model(model_path, dev, prefer_fp16)
+    return _model_desc
+
+
+def shared_bench(dev, margin: int) -> float:
+    global _bench_sec
+    if _bench_sec is None:
+        try:
+            _bench_sec = benchmark(_model_desc, dev, margin)
+        except Exception:
+            _bench_sec = -1
+    return _bench_sec
 
 
 def fmt_eta(sec: float) -> str:
-    return f"~{round(sec / 60)}m" if sec >= 90 else f"~{round(sec)}s"
+    if sec < 90:
+        return f"~{round(sec)}s"
+    h, m = divmod(round(sec / 60), 60)
+    return f"~{h}h {m:02d}m" if h else f"~{m}m"
 
 
 def fmt_clock(sec: float) -> str:
@@ -273,213 +493,641 @@ def fmt_clock(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def tile_count(wh) -> int:
+    w, h = wh
+    return ((w + TILE - 1) // TILE) * ((h + TILE - 1) // TILE)
+
+
+def tile_calls(wh) -> int:
+    """Batched model calls needed for one page at its real size."""
+    return (tile_count(wh) + BATCH - 1) // BATCH
+
+
+def sniff_pages(pages, extracted: bool, zin, pwd=None) -> list:
+    """(w, h) per page from headers only; failures get the median page."""
+    raw = []
+    for _, ref in pages:
+        try:
+            if extracted:
+                with Image.open(ref) as im:
+                    raw.append(im.size)
+            else:
+                with zin.open(ref, pwd=pwd) as fh, \
+                        Image.open(io.BytesIO(fh.read(262144))) as im:
+                    raw.append(im.size)
+        except Exception:
+            raw.append(None)
+    known = [s for s in raw if s and s[0] * s[1]]
+    med = sorted(known, key=lambda s: s[0] * s[1])[len(known) // 2] if known else (1200, 1700)
+    return [s if s and s[0] * s[1] else med for s in raw]
+
+
+def benchmark(desc, dev: torch.device, margin: int = MARGIN) -> float:
+    """Seconds per tile batch on this machine; the warmup pass pre-compiles."""
+    dtype = next(desc.model.parameters()).dtype
+    ptile = TILE + 2 * margin
+    ptile += (-ptile) % size_multiple(desc)
+    x = torch.rand(BATCH, desc.input_channels, ptile, ptile,
+                   device=dev, dtype=dtype)
+
+    def sync():
+        if dev.type == "mps":
+            torch.mps.synchronize()
+        elif dev.type == "cuda":
+            torch.cuda.synchronize()
+
+    with torch.inference_mode():
+        desc.model(x)
+        sync()
+        ts = []
+        for _ in range(1 if dev.type == "cpu" else 2):
+            t = time.monotonic()
+            desc.model(x)
+            sync()
+            ts.append(time.monotonic() - t)
+    del x
+    if dev.type == "mps":
+        torch.mps.empty_cache()
+    elif dev.type == "cuda":
+        torch.cuda.empty_cache()
+    return sum(ts) / len(ts)
+
+
 def main():
     p = argparse.ArgumentParser(
         prog="mangaupscale",
-        description="Upscale every page in a .cbz/.cbr (4x IllustrationJaNai V3 detail)")
-    p.add_argument("input", nargs="?", help="input .cbz or .cbr")
-    p.add_argument("-filepath", "--filepath", help="input .cbz or .cbr")
+        description="Upscale every page in a comic archive (4x IllustrationJaNai V3 detail)")
+    p.add_argument("input", nargs="?",
+                   help="input archive or folder of archives "
+                        "(.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz)")
     p.add_argument("-o", "--output", help="output .cbz path")
+    p.add_argument("--model", help="model file (default: models/" + MODEL_FILE + ")")
+    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto",
+                   help="compute device (default: auto)")
+    p.add_argument("--quality", type=int, default=QUALITY, metavar="N",
+                   help="jpeg quality 1-100 (default 95)")
+    p.add_argument("--margin", type=int, default=MARGIN, metavar="N",
+                   help="tile context margin in px (default 8)")
+    p.add_argument("--pages", metavar="A-B",
+                   help="only upscale pages A-B (1-based; applies to each input)")
+    p.add_argument("--password", help="password for encrypted archives")
+    p.add_argument("--jpeg-png", action="store_true",
+                   help="encode .png pages as jpeg too (default keeps png lossless)")
+    p.add_argument("--quiet", action="store_true", help="hide per-page progress")
+    p.add_argument("--dry-run", action="store_true", help="print the plan and exit")
+    p.add_argument("--fresh", action="store_true", help="ignore staged progress and restart")
+    p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--bench", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--bench-sec", type=float, help=argparse.SUPPRESS)
     # some launchers hand the path over with a '-/' or '-~' prefix
     argv = [a[1:] if a.startswith(("-/", "-~")) else a for a in sys.argv[1:]]
     args, rest = p.parse_known_args(argv)
     if rest:
-        if len(rest) == 1 and not (args.input or args.filepath):
+        if len(rest) == 1 and not args.input:
             args.input = rest[0]  # e.g. a file whose name starts with '-'
         else:
             p.error(f"unrecognized arguments: {' '.join(rest)}")
 
-    if args.filepath and args.input:
-        p.error("input given twice (positional and -filepath)")
-    src = args.filepath or args.input
+    if not 1 <= args.quality <= 100:
+        p.error("--quality must be 1-100")
+    if args.margin < 0:
+        p.error("--margin must be >= 0")
+    page_range = None
+    if args.pages:
+        try:
+            page_range = parse_pages(args.pages)
+        except ValueError:
+            p.error("--pages expects A-B or N (1-based)")
+    model_path = Path(args.model).expanduser() if args.model \
+        else MODEL_DIR / MODEL_FILE
+    if args.bench:
+        dev = device(args.device)
+        shared_model(model_path, dev, dev.type in ("cuda", "mps"))
+        print(shared_bench(dev, args.margin))
+        return
+
+    src = args.input
     if not src:
-        p.error("input file required (positional or -filepath)")
-    src = os.path.expanduser(src.strip().strip("'\""))
-    if not Path(src).exists() and Path(src.lstrip("-")).exists():
-        src = src.lstrip("-")
+        p.error("input file required")
+    if not args.worker:  # typed paths get cleaned up; worker paths are exact
+        src = os.path.expanduser(src.strip().strip("'\""))
+        if not Path(src).exists() and Path(src.lstrip("-")).exists():
+            src = src.lstrip("-")
     if not Path(src).exists():
         die(f"no such file: {src}")
-    if Path(src).suffix.lower() not in (".cbz", ".cbr"):
-        die(f"expected a .cbz or .cbr, got: {src}")
 
-    # Sniff magic bytes; extensions can lie (a zip named .cbr, a rar named .cbz).
-    with open(src, "rb") as fh:
-        magic = fh.read(8)
-    is_rar = magic.startswith(b"Rar!")
-    if not (is_rar or magic[:2] == b"PK"):
-        die(f"not a zip or rar archive: {src}")
+    if os.path.isdir(src):
+        if args.output:
+            p.error("--output does not apply to folder input")
+        try:
+            files = sorted(
+                (f for f in Path(src).iterdir() if f.is_file()
+                 and f.suffix.lower() in ARCHIVE_SUFFIXES
+                 and not f.name.endswith(".4x.cbz")),
+                key=lambda f: natkey(f.name))
+        except OSError as e:
+            die(f"cannot read folder: {e}")
+        if not files:
+            die(f"no archives in folder: {src}")
+    else:
+        files = [src]
 
-    model_path = MODEL_DIR / MODEL_FILE
-    if not model_path.exists():
+    if not args.dry_run and not model_path.exists():
         die(f"missing model: {model_path}")
 
-    dst = args.output or str(Path(src).with_name(f"{Path(src).stem}.4x.cbz"))
-    suffix = Path(dst).suffix.lower()
-    if suffix not in (".cbz", ".zip"):
-        dst = str(Path(dst).with_suffix(".cbz")) if suffix else dst + ".cbz"
-    if Path(dst).resolve() == Path(src).resolve():
-        die("output path is the input file")
-    if not Path(dst).parent.exists():
-        die(f"output directory does not exist: {Path(dst).parent}")
+    def attempt(f):
+        try:
+            run(f, args)
+            return 0
+        except Restart:
+            raise
+        except JobError as e:
+            console.print(f"[red]{escape(Path(f).name)}: "
+                          f"{escape(str(e))}[/]")
+        except Exception as e:
+            console.print(f"[red]{escape(Path(f).name)}: "
+                          f"{escape(type(e).__name__ + ': ' + str(e))}[/]")
+            return EXIT_CRASH
+        return 1
 
-    dev = device()
+    if args.worker:
+        try:
+            sys.exit(attempt(src))
+        except Restart:
+            sys.exit(EXIT_RESTART)
+
+    bench = -1.0 if args.dry_run else bench_once(args)
+    if len(files) > 1:
+        queue_eta(files, args, model_path, bench)
+    if (not args.dry_run and sys.platform == "darwin"
+            and shutil.which("caffeinate")):
+        # an unattended queue should not lose the night to idle sleep
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+
+    # The gpu work happens in worker processes, never here: a worker that
+    # sees non-finite output exits and a new one resumes from staging.
+    failed = []
+    for k, f in enumerate(files, 1):
+        if len(files) > 1:
+            console.print(f"[dim]file {k}/{len(files)}[/]")
+        rc = attempt(f) if args.dry_run else supervise(f, args, bench)
+        if rc == EXIT_DISK:
+            sys.exit(1)
+        if rc:
+            failed.append(f)
+    if failed:
+        if len(files) > 1:
+            console.print(f"[yellow]{len(failed)}/{len(files)} "
+                          "files failed[/]")
+        sys.exit(1)
+
+
+def worker_flags(args) -> list:
+    flags = [f"--device={args.device}", f"--quality={args.quality}",
+             f"--margin={args.margin}"]
+    for opt in ("output", "model", "pages", "password"):
+        if getattr(args, opt):
+            flags.append(f"--{opt}={getattr(args, opt)}")
+    if args.jpeg_png:
+        flags.append("--jpeg-png")
+    if args.quiet:
+        flags.append("--quiet")
+    return flags
+
+
+def bench_once(args) -> float:
+    """Seconds per tile batch, timed in a throwaway process so the
+    supervisor never holds gpu memory. -1 when it cannot be measured."""
+    console.print("[dim]timing the model...[/]")
+    out = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--bench",
+         *worker_flags(args)], capture_output=True, text=True).stdout
+    try:
+        return float(out.split()[-1])
+    except (IndexError, ValueError):
+        return -1.0
+
+
+def supervise(src, args, bench: float) -> int:
+    """Run one input in worker processes until it is done; returns the
+    last worker's exit code."""
+    base = [sys.executable, os.path.abspath(__file__), "--worker",
+            *worker_flags(args)]
+    if bench > 0:
+        base.append(f"--bench-sec={bench}")
+    fresh = args.fresh
+    strikes = 0
+    for _ in range(MAX_RESTARTS):
+        before = staged_count(src, args)
+        proc = subprocess.Popen(
+            base + (["--fresh"] if fresh else []) + ["--", str(src)])
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            # the worker got the same ctrl-c. Finished pages are already
+            # staged, so a worker stuck in a long model call is killed
+            # rather than left holding gpu memory.
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        if rc in (130, -2):
+            raise KeyboardInterrupt
+        if rc == EXIT_CRASH or rc < 0:
+            # a gpu error or a kill for memory is worth another worker,
+            # but two in a row without a new page is a real failure
+            strikes = 0 if staged_count(src, args) > before else strikes + 1
+            if strikes == 2:
+                return rc
+            console.print("[yellow]worker stopped unexpectedly; "
+                          "restarting it[/]")
+        elif rc != EXIT_RESTART:
+            return rc
+        fresh = False  # a restart must keep what the last worker staged
+    console.print(f"[red]{escape(Path(src).name)}: gave up after "
+                  f"{MAX_RESTARTS} restarts[/]")
+    return 1
+
+
+def run(src, args):
+    tmp = None
+    zin = None
+
+    def bail(msg):
+        # drop whatever this input opened, then let the queue skip it
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if zin is not None:
+            zin.close()
+        raise JobError(msg)
+
+    model_path = Path(args.model).expanduser() if args.model else MODEL_DIR / MODEL_FILE
+
+    dst = out_path(src, args)
+    if Path(dst).resolve() == Path(src).resolve():
+        bail("output path is the input file")
+    if not Path(dst).parent.exists():
+        bail(f"output directory does not exist: {Path(dst).parent}")
+
+    stage_dir = Path(str(dst) + ".staging")
+
+    dev = device(args.device)
     prefer_fp16 = dev.type in ("cuda", "mps")  # fp16 on CPU is slower than fp32
     if dev.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
-    tmp = None
-    zin = None
-    if is_rar:
-        tmp = tempfile.mkdtemp(prefix="mangaupscale-")
-        try:
-            extract_rar(src, tmp)
-            raw_pages, extra = collect_rar_pages(tmp)
-        except BaseException:
-            shutil.rmtree(tmp, ignore_errors=True)
-            raise
-        read_page = read_extra = lambda p: Path(p).read_bytes()
-    else:
-        try:
-            zin = zipfile.ZipFile(src)
-        except zipfile.BadZipFile:
-            die(f"not a valid zip/cbz: {src}")
-        raw_pages, extra = [], []
-        for info in zin.infolist():
-            nm = arcname(info.filename)
-            if info.is_dir() or not is_safe(nm) or is_junk(nm):
-                continue
-            (raw_pages if PurePosixPath(nm).suffix.lower() in IMG_EXTS else extra) \
-                .append((nm, info))
-        raw_pages.sort(key=lambda kv: natkey(kv[0]))
-        read_page = read_extra = lambda i: zin.read(i)
+    pwd = args.password.encode() if args.password else None
 
+    zin, tmp, raw_pages, extra, read_page = open_input(src, args)
+    extracted = tmp is not None
+
+    page_range = parse_pages(args.pages) if args.pages else None
     pages = raw_pages
+    if page_range:
+        lo, hi = page_range
+        pages = pages[lo - 1:hi]
     n = len(pages)
     if not n:
+        bail("no images found in input")
+
+    # a finished cbz from an earlier run makes this input a no-op; entry
+    # count is checked so --pages output never counts as the full book
+    if (Path(dst).exists() and not stage_dir.exists() and not args.fresh
+            and output_complete(dst, len(extra) + n)):
+        console.print(f"[dim]skip {escape(Path(src).name)}: "
+                      "output already complete[/]")
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
-        die("no images found in input")
+        if zin is not None:
+            zin.close()
+        return
 
-    est = SEC_PER_PAGE * n
     console.print(
         f"\n[bold]{escape(Path(src).name)}[/] -> [cyan]4x detail[/] -> {escape(Path(dst).name)}")
-    console.print(
-        f"[dim]{n} pages on {dev.type}, {fmt_eta(SEC_PER_PAGE)}/page expected, "
-        f"{fmt_eta(est)} total[/]\n")
+    console.print(f"[dim]{n} pages on {dev.type}[/]")
+    free_gb = shutil.disk_usage(Path(dst).parent).free / 1e9
+    if free_gb < Path(src).stat().st_size / 1e9 * 2:
+        console.print(f"[yellow]warning: only {free_gb:.0f} GB free on {Path(dst).parent}[/]")
 
-    model_desc = load_model(model_path, dev, prefer_fp16)
+    # Staged output: pages land as files in dst.staging while the cbz is
+    # assembled at the end, so a crash leaves resumable progress behind.
+    manifest_path = stage_dir / "manifest.jsonl"
+    head = stage_head(src, n, model_path, args)
+    manifest_pages, diff = staged_pages(stage_dir, head) \
+        if stage_dir.exists() and not args.fresh else ([], [])
+    if diff:
+        # hours of pages may sit in there: never discard them on a guess
+        what = ", ".join("page count" if k == "n" else k for k in diff)
+        bail(f"staged progress was made with a different {what}; "
+             "rerun with the old settings or use --fresh to discard it")
+    start_idx = len(manifest_pages)
+    if start_idx:
+        console.print(f"[dim]resuming {start_idx}/{n} pages[/]")
+
+    # only the pages still to do get sniffed; staged ones are already paid for
+    sizes = {i: s for i, s in enumerate(
+        sniff_pages(pages[start_idx:], extracted, zin, pwd), start_idx)}
+    staged_bytes = [sum((stage_dir / e["file"]).stat().st_size
+                        for e in manifest_pages if e["file"])]
+
+    px_left = sum(w * h for w, h in sizes.values())
+    work_calls = sum(tile_calls(s) for s in sizes.values())
+
+    if args.dry_run:  # returns before anything on disk is touched
+        console.print(f"[dim]dry run: {n - start_idx} pages to go, "
+                      f"{px_left / 1e6:.0f} MP, {work_calls} model calls, "
+                      f"output {escape(dst)}[/]")
+        if not model_path.exists():
+            console.print(f"[yellow]warning: model file missing: "
+                          f"{escape(str(model_path))}[/]")
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if zin is not None:
+            zin.close()
+        return
+
+    if stage_dir.exists() and not manifest_pages:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(exist_ok=True)
+    with open(manifest_path, "w") as f:
+        f.write(json.dumps(head) + "\n")
+        for e in manifest_pages:
+            f.write(json.dumps(e) + "\n")
+
+    if not model_path.exists():
+        bail(f"missing model: {model_path}")
+    shared_model(model_path, dev, prefer_fp16)
+    bench = args.bench_sec or shared_bench(dev, args.margin)
+    est = (SEC_PER_PAGE * (n - start_idx) if bench < 0
+           else work_calls * bench)
+    console.print(f"[dim]{fmt_eta(est)} estimated[/]\n")
     t0 = time.monotonic()
-    done = 0
+    done = start_idx
     w = len(str(n))
 
-    # Write to a side file, rename at the end. A crash or cancel can never
-    # leave a truncated archive masquerading as the finished output.
+    pool = ThreadPoolExecutor(1)
+    prep = ThreadPoolExecutor(1)
+    pending = []
+    samples = []
+    prep_map = {}
+
+    def prepare(i):
+        name, ref = pages[i]
+        try:
+            data = read_page(ref)
+        except Exception:
+            return None, None, "read"
+        try:
+            img = Image.open(io.BytesIO(data))
+            img = ImageOps.exif_transpose(img)
+            if "A" in img.getbands() or "transparency" in img.info:
+                img = Image.alpha_composite(
+                    Image.new("RGBA", img.size, (255, 255, 255, 255)),
+                    img.convert("RGBA")).convert("RGB")
+            else:
+                img = img.convert("RGB")
+            return None, img, None
+        except Exception:
+            return data, None, "decode"
+
+    def store(i, name, arr):
+        # PIL conversion and jpeg encode run here on the pool thread so the
+        # GPU pipeline is never stalled by host-side work
+        out_name, out_data = encode_page(array_to_pil(arr), name,
+                                         args.quality, args.jpeg_png)
+        staged = f"{i:05d}{PurePosixPath(out_name).suffix}"
+        (stage_dir / staged).write_bytes(out_data)
+        return out_name, staged
+
+    def store_raw(i, name, data):
+        staged = f"{i:05d}{PurePosixPath(name).suffix}"
+        (stage_dir / staged).write_bytes(data)
+        return name, staged
+
+    def manifest_add(i, arc, staged):
+        if staged:
+            staged_bytes[0] += (stage_dir / staged).stat().st_size
+        e = {"i": i, "arc": arc, "file": staged}
+        manifest_pages.append(e)
+        with open(manifest_path, "a") as f:
+            f.write(json.dumps(e) + "\n")
+
+    def drain(keep=1):
+        while len(pending) > keep:
+            f, pi = pending.pop(0)
+            arc, staged = f.result()
+            manifest_add(pi, arc, staged)
+
+    def trim():
+        if dev.type == "mps":
+            torch.mps.empty_cache()
+        elif dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def rescue(name, x32):
+        """fp16 overflowed on a clean device, so the page itself is the
+        trigger: fp32 on the device, then cpu. Small batches keep the
+        fp32 activations inside the memory the fp16 path was using."""
+        tries = [(dev, 2)] if is_fp16 else []
+        if dev.type != "cpu":
+            tries.append((torch.device("cpu"), 1))
+        for d, batch in tries:
+            console.print(f"[yellow]non-finite output on {escape(name)}; "
+                          f"retrying fp32 on {d.type}[/]")
+            trim()
+            try:
+                desc = load_model(model_path, d, prefer_fp16=False)
+                return upscale_tensor(x32.to(d), desc, TILE, args.margin, batch)
+            except Fp16Overflow:
+                pass
+        return None
+
+    is_fp16 = next(_model_desc.model.parameters()).dtype == torch.float16
+    clean_pages = 0  # pages this process has upscaled without trouble
+    best_tile = float("inf")
+
+    # Pages are staged as files, then zipped in one pass at the end. A
+    # crash or cancel keeps dst.staging so rerunning resumes where it left off.
     tmp_dst = dst + ".partial"
     try:
-        with zipfile.ZipFile(tmp_dst, "w", zipfile.ZIP_DEFLATED) as zout:
-            seen = set()
+        if start_idx < n:
+            prep_map[start_idx] = prep.submit(prepare, start_idx)
+        for i in range(start_idx, n):
+            t_iter = time.monotonic()
+            name, ref = pages[i]
+            data, img, err = prep_map.pop(i).result()
+            if i + 1 < n:
+                prep_map[i + 1] = prep.submit(prepare, i + 1)
+            px_left -= sizes[i][0] * sizes[i][1]
 
-            def unique(nm):
-                while nm in seen:
-                    pp = PurePosixPath(nm)
-                    nm = str(pp.with_name(pp.stem + "~" + pp.suffix))
-                seen.add(nm)
-                return nm
+            if err == "read":
+                done += 1
+                if not args.quiet:
+                    console.print(
+                        f"[yellow]{done:>{w}}/{n}  unreadable page "
+                        f"{escape(name)}, skipping[/]")
+                # recorded without a file, so a resume does not stop here
+                drain(0)
+                manifest_add(i, name, None)
+                continue
+            if img is None:
+                done += 1
+                if not args.quiet:
+                    console.print(
+                        f"[yellow]{done:>{w}}/{n}  unreadable page "
+                        f"{escape(name)}, copying as-is[/]")
+                pending.append((pool.submit(store_raw, i, name, data), i))
+                drain()
+                continue
 
-            for name, ref in extra:
-                zout.writestr(unique(name), read_extra(ref))
+            arr = np.asarray(img, dtype=np.float32) / 255.0
+            x32 = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(dev)
+            x = x32.half() if is_fp16 else x32
 
-            wlock = threading.Lock()
-            pool = ThreadPoolExecutor(1)
-            pending = []
-
-            def store(img, name):
-                out_name, out_data = encode_page(img, name)
-                with wlock:
-                    zout.writestr(unique(out_name), out_data,
-                                  compress_type=zipfile.ZIP_STORED)
-
-            def store_raw(name, data):
-                with wlock:
-                    zout.writestr(unique(name), data,
-                                  compress_type=zipfile.ZIP_STORED)
-
+            t1 = time.monotonic()
+            rescued = False
             try:
-                for name, ref in pages:
-                    data = read_page(ref)
-                    try:
-                        img = Image.open(io.BytesIO(data))
-                        img = ImageOps.exif_transpose(img)
-                        if "A" in img.getbands() or "transparency" in img.info:
-                            img = Image.alpha_composite(
-                                Image.new("RGBA", img.size, (255, 255, 255, 255)),
-                                img.convert("RGBA")).convert("RGB")
-                        else:
-                            img = img.convert("RGB")
-                    except Exception:
-                        done += 1
-                        console.print(
-                            f"[yellow]{done:>{w}}/{n}  unreadable page "
-                            f"{escape(name)}, copying as-is[/]")
-                        pending.append(pool.submit(store_raw, name, data))
-                        while len(pending) > 1:
-                            pending.pop(0).result()
-                        continue
+                res = upscale_tensor(x, _model_desc, TILE, args.margin, BATCH)
+            except Fp16Overflow:
+                if clean_pages:
+                    # After good pages this is device state, not the page:
+                    # the same page comes out clean in a new process.
+                    drain(0)
+                    console.print(
+                        f"[yellow]{dev.type} output went non-finite on "
+                        f"{escape(name)}; restarting the worker[/]")
+                    raise Restart
+                rescued = True
+                res = rescue(name, x32)
+            if res is None:
+                # nothing produced a finite page; ship it at source size
+                # rather than lose the volume
+                done += 1
+                console.print(
+                    f"[yellow]{done:>{w}}/{n}  {escape(name)} failed "
+                    "to upscale, copying as-is[/]")
+                pending.append(
+                    (pool.submit(store_raw, i, name, read_page(ref)), i))
+                drain(0)
+                if i + 1 < n:
+                    raise Restart
+                continue
+            dt = time.monotonic() - t1
+            scale = _model_desc.scale
+            pending.append((pool.submit(store, i, name, res), i))
+            # at most one encode stays in flight: it overlaps the next
+            # page's upscale without hoarding tensors
+            drain()
 
-                    arr = np.asarray(img, dtype=np.float32) / 255.0
-                    x32 = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(dev)
-                    x = x32.half() if next(model_desc.model.parameters()).dtype == torch.float16 \
-                        else x32
-
-                    t1 = time.monotonic()
-                    y = upscale_tensor(x, model_desc, TILE, MARGIN, BATCH)
-                    if not torch.isfinite(y).all():
-                        console.print(
-                            f"[yellow]fp16 overflow on {escape(name)}; retrying fp32[/]")
-                        model_desc = load_model(model_path, dev, prefer_fp16=False)
-                        y = upscale_tensor(x32, model_desc, TILE, MARGIN, BATCH)
-                    dt = time.monotonic() - t1
-                    scale = model_desc.scale
-                    pending.append(pool.submit(store, tensor_to_pil(y), name))
-                    del y
-                    # at most one encode stays in flight: the zip write
-                    # overlaps the next decode without hoarding tensors
-                    while len(pending) > 1:
-                        pending.pop(0).result()
-
-                    if dev.type == "mps":
-                        torch.mps.empty_cache()
-                    elif dev.type == "cuda":
-                        torch.cuda.empty_cache()
-                    done += 1
-                    elapsed = time.monotonic() - t0
-                    eta = elapsed / done * (n - done)
+            done += 1
+            clean_pages += not rescued
+            del x, x32, res
+            trim()
+            if done % 16 == 0:
+                free_b = shutil.disk_usage(Path(dst).parent).free
+                if free_b < staged_bytes[0] / done * (n - done) * 1.2:
+                    drain(0)
+                    die("not enough disk for projected output", EXIT_DISK)
+            elapsed = time.monotonic() - t0
+            samples.append((img.width * img.height, time.monotonic() - t_iter))
+            win = samples[-12:]
+            rate = sum(d for _, d in win) / sum(p for p, _ in win)
+            eta = max(0.0, rate * px_left)
+            if not args.quiet:
+                left = (f"{done:>{w}}/{n}  {name}  {img.width}x{img.height} -> "
+                        f"{img.width * scale}x{img.height * scale}")
+                right = (f"{dt:>6.1f}s  elapsed {fmt_clock(elapsed):>8}  "
+                         f"eta {fmt_clock(eta):>8}")
+                gap = console.width - cell_len(left) - cell_len(right)
+                if gap < 2:  # name too long for this terminal: middle-truncate it
+                    keep = max(4, console.width - cell_len(right) - cell_len(
+                        f"{done:>{w}}/{n}    {img.width}x{img.height} -> "
+                        f"{img.width * scale}x{img.height * scale}") - 3)
+                    if cell_len(name) > keep:
+                        name = name[: keep // 2] + "…" + name[-(keep - keep // 2):]
                     left = (f"{done:>{w}}/{n}  {name}  {img.width}x{img.height} -> "
                             f"{img.width * scale}x{img.height * scale}")
-                    right = (f"{dt:>6.1f}s  elapsed {fmt_clock(elapsed):>8}  "
-                             f"eta {fmt_clock(eta):>8}")
-                    gap = console.width - cell_len(left) - cell_len(right)
-                    if gap < 2:  # name too long for this terminal: middle-truncate it
-                        keep = max(4, console.width - cell_len(right) - cell_len(
-                            f"{done:>{w}}/{n}    {img.width}x{img.height} -> "
-                            f"{img.width * scale}x{img.height * scale}") - 3)
-                        if cell_len(name) > keep:
-                            name = name[: keep // 2] + "…" + name[-(keep - keep // 2):]
-                        left = (f"{done:>{w}}/{n}  {name}  {img.width}x{img.height} -> "
-                                f"{img.width * scale}x{img.height * scale}")
-                        gap = max(1, console.width - cell_len(left) - cell_len(right))
+                    gap = max(1, console.width - cell_len(left) - cell_len(right))
+                console.print(
+                    f"[dim]{escape(left)}[/]{' ' * gap}"
+                    f"[green]{right[:7]}[/][dim]{right[7:]}[/]")
+            if rescued and i + 1 < n:
+                # drop the fallback models with the process
+                drain(0)
+                raise Restart
+            per_tile = dt / tile_count((img.width, img.height))
+            best_tile = min(best_tile, per_tile)
+            if clean_pages >= 3 and per_tile > 4 * best_tile and i + 1 < n:
+                # a worker that slows this much is swapping, not working
+                drain(0)
+                console.print(f"[yellow]{dev.type} slowed to "
+                              f"{per_tile / best_tile:.0f}x; "
+                              "restarting the worker[/]")
+                raise Restart
+
+        drain(0)
+
+        staged = [e for e in manifest_pages if e["file"]]
+        if not staged:
+            raise JobError("no readable pages (encrypted archive? try --password)")
+
+        # One pass over the staged files builds the final archive; pages are
+        # ZIP_STORED so the output needs roughly the staged bytes again.
+        free_b = shutil.disk_usage(Path(dst).parent).free
+        if free_b < staged_bytes[0]:
+            die(f"not enough disk for output "
+                f"({staged_bytes[0] / 1e9:.1f} GB staged)", EXIT_DISK)
+        try:
+            with zipfile.ZipFile(tmp_dst, "w", zipfile.ZIP_DEFLATED) as zout:
+                seen = set()
+                renamed = []
+
+                def unique(nm):
+                    orig = nm
+                    while nm in seen:
+                        pp = PurePosixPath(nm)
+                        nm = str(pp.with_name(pp.stem + "~" + pp.suffix))
+                    seen.add(nm)
+                    if nm != orig:
+                        renamed.append(f"{orig}->{nm}")
+                    return nm
+
+                for name, ref in extra:
+                    arc = unique(name)
+                    if extracted:
+                        zout.write(str(ref), arc)
+                    else:
+                        with zin.open(ref, pwd=pwd) as sf, \
+                                zout.open(arc, "w") as df:
+                            shutil.copyfileobj(sf, df, 1024 * 1024)
+                for e in staged:
+                    zout.write(str(stage_dir / e["file"]), unique(e["arc"]),
+                               compress_type=zipfile.ZIP_STORED)
+            os.replace(tmp_dst, dst)
+            if renamed:
+                console.print(f"[dim]renamed duplicate entries: "
+                              f"{escape(', '.join(renamed))}[/]")
+            try:
+                with zipfile.ZipFile(dst) as zf:
+                    got = len(zf.infolist())
+                want = len(extra) + len(staged)
+                if got != want:
                     console.print(
-                        f"[dim]{escape(left)}[/]{' ' * gap}"
-                        f"[green]{right[:7]}[/][dim]{right[7:]}[/]")
-                for f in pending:
-                    f.result()
-            finally:
-                pool.shutdown(wait=True)
-        os.replace(tmp_dst, dst)
-    except BaseException:
-        Path(tmp_dst).unlink(missing_ok=True)
+                        f"[yellow]warning: output has {got} entries, expected {want}[/]")
+            except Exception:
+                pass
+        except BaseException:
+            Path(tmp_dst).unlink(missing_ok=True)
+            raise
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    except KeyboardInterrupt:
+        drain(0)  # the encode in flight is a finished page; record it
         raise
     finally:
+        prep.shutdown(wait=True)
+        pool.shutdown(wait=True)
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
         if zin is not None:
@@ -490,9 +1138,72 @@ def main():
                   f"({time.monotonic() - t0:.0f}s, {n} pages, {size_mb:.0f} MB)")
 
 
+def probe(src, args, model_path):
+    """Remaining model work for one input, for the folder ETA.
+    Returns (tile calls, pages left, already done)."""
+    zin, tmp, raw_pages, extra, _ = open_input(src, args)
+    try:
+        dst = out_path(src, args)
+        stage_dir = Path(str(dst) + ".staging")
+        page_range = parse_pages(args.pages) if args.pages else None
+        pages = raw_pages[page_range[0] - 1:page_range[1]] \
+            if page_range else raw_pages
+        n = len(pages)
+        if not n:
+            raise JobError("no images found in input")
+        if (Path(dst).exists() and not stage_dir.exists() and not args.fresh
+                and output_complete(dst, len(extra) + n)):
+            return 0, 0, True
+        kept, diff = staged_pages(
+            stage_dir, stage_head(src, n, model_path, args)) \
+            if stage_dir.exists() and not args.fresh else ([], [])
+        if diff:
+            raise JobError("staged progress has other settings")
+        start_idx = len(kept)
+        pwd = args.password.encode() if args.password else None
+        sizes = sniff_pages(pages[start_idx:], tmp is not None, zin, pwd)
+        return sum(tile_calls(s) for s in sizes), n - start_idx, False
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if zin is not None:
+            zin.close()
+
+
+def queue_eta(files, args, model_path, bench: float):
+    """One-line ETA for a whole folder run; best effort, never fatal."""
+    try:
+        console.print(f"[dim]scanning {len(files)} archives...[/]")
+        total, todo, src_bytes = 0.0, 0, 0
+        for f in files:
+            try:
+                calls, left, _ = probe(f, args, model_path)
+            except Exception:
+                continue
+            if left:
+                todo += 1
+                src_bytes += Path(f).stat().st_size
+                total += calls * bench if bench > 0 else left * SEC_PER_PAGE
+        if total > 0:
+            console.print(f"[dim]queue estimate: {fmt_eta(total)} "
+                          f"for {todo} files[/]")
+        # 4x jpeg pages have come out near 8x the source archive size
+        need = src_bytes * 8
+        free_b = shutil.disk_usage(Path(files[0]).parent).free
+        if need > free_b:
+            console.print(
+                f"[yellow]warning: roughly {need / 1e9:.0f} GB of output "
+                f"expected, {free_b / 1e9:.0f} GB free[/]")
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     try:
         main()
     except (KeyboardInterrupt, EOFError):
-        console.print("\n[dim]Cancelled[/]")
+        if "--worker" not in sys.argv:  # the supervisor reports it once
+            console.print("\n[dim]Cancelled[/]")
         sys.exit(130)
