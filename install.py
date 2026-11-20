@@ -85,6 +85,8 @@ def fetch_model():
     print(f"downloading {MODEL.name} (~140 MB)")
     try:
         urllib.request.urlretrieve(MODEL_URL, str(MODEL) + ".part")
+        if Path(str(MODEL) + ".part").stat().st_size < 50_000_000:
+            raise OSError("download too small, probably an error page")
         os.replace(str(MODEL) + ".part", MODEL)
     except Exception as e:
         Path(str(MODEL) + ".part").unlink(missing_ok=True)

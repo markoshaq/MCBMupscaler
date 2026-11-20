@@ -327,9 +327,7 @@ def batch_candidates(dev) -> list:
 
 def pick_config(model_path, devs, margin):
     """Time the model on each device, then sweep batch sizes on the
-    winner. Returns (device, desc, batch, sec per batch call).
-    cpu is timed only against xpu-class devices: one fp32 pass takes
-    minutes and never beats cuda or mps anyway."""
+    winner. Returns (device, desc, batch, sec per batch call)."""
     best = None
     for dev in devs:
         try:
