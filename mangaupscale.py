@@ -172,7 +172,26 @@ def upscale_tensor(x: torch.Tensor, desc, tile: int, margin: int,
     ptile = tile + 2 * margin
     ptile += (-ptile) % size_multiple(desc)
 
+    def drain(y, chunk):
+        # one uint8 conversion + one contiguous copy per batch; the
+        # isfinite reduction rides the same sync instead of stalling
+        # the pipeline on its own
+        finite = torch.isfinite(y).all()
+        yb = (y.clamp_(0, 1).float().mul(255).round().to(torch.uint8)
+              .permute(0, 2, 3, 1).cpu().numpy())
+        if not bool(finite):
+            raise Fp16Overflow
+        for k, j in enumerate(chunk):
+            fx0, fy0, _, _, x0, y0, x1, y1 = j
+            oy, ox = (y0 - fy0) * scale, (x0 - fx0) * scale
+            out[y0 * scale : y1 * scale, x0 * scale : x1 * scale] = \
+                yb[k, oy : oy + (y1 - y0) * scale,
+                   ox : ox + (x1 - x0) * scale]
+
+    # Each forward is queued before the previous batch's copy drains, so
+    # the host-side work hides under gpu compute instead of idling it.
     with torch.inference_mode():
+        prev = None
         for i in range(0, len(jobs), batch_size):
             chunk = jobs[i : i + batch_size]
             batch = torch.cat(
@@ -180,18 +199,11 @@ def upscale_tensor(x: torch.Tensor, desc, tile: int, margin: int,
                  for j in chunk], dim=0
             )
             y = desc.model(batch)
-            if not bool(torch.isfinite(y).all()):
-                raise Fp16Overflow
-            y.clamp_(0, 1)
-            for k, j in enumerate(chunk):
-                fx0, fy0, _, _, x0, y0, x1, y1 = j
-                oy, ox = (y0 - fy0) * scale, (x0 - fx0) * scale
-                t = y[k, :, oy : oy + (y1 - y0) * scale,
-                        ox : ox + (x1 - x0) * scale]
-                # non-inplace: .float() aliases y when the model is fp32
-                t = t.float().mul(255).round().to(torch.uint8)
-                out[y0 * scale : y1 * scale, x0 * scale : x1 * scale] = \
-                    t.permute(1, 2, 0).cpu().numpy()
+            if prev is not None:
+                drain(*prev)
+            prev = (y, chunk)
+        if prev is not None:
+            drain(*prev)
     return out
 
 
@@ -326,8 +338,9 @@ def batch_candidates(dev) -> list:
 
 
 def pick_config(model_path, devs, margin):
-    """Time the model on each device, then sweep batch sizes on the
-    winner. Returns (device, desc, batch, sec per batch call)."""
+    """Time the model on each device, then sweep batch and tile sizes
+    on the winner. Returns (device, desc, batch, tile, sec per call).
+    All rates compare sec per unit of tile area."""
     best = None
     for dev in devs:
         try:
@@ -349,7 +362,8 @@ def pick_config(model_path, devs, margin):
     if best is None:
         raise JobError("no device could run the model")
     sec, dev, desc = best
-    best_rate, best_t, bsz = sec / BATCH, sec, BATCH
+    best_rate, best_t, bsz, bst = \
+        sec / (BATCH * TILE * TILE), sec, BATCH, TILE
     for cand in batch_candidates(dev):
         if cand == BATCH:
             continue
@@ -359,9 +373,16 @@ def pick_config(model_path, devs, margin):
             if cand > bsz:
                 break  # a heavier batch only asks for more memory
             continue
-        if t / cand < best_rate:
-            best_rate, best_t, bsz = t / cand, t, cand
-    return dev, desc, bsz, best_t
+        if t / (cand * TILE * TILE) < best_rate:
+            best_rate, best_t, bsz = t / (cand * TILE * TILE), t, cand
+    for cand in (384, 512):
+        try:
+            t = benchmark(desc, dev, margin, bsz, cand)
+        except Exception:
+            break  # a bigger tile only asks for more memory
+        if t / (bsz * cand * cand) < best_rate:
+            best_rate, best_t, bst = t / (bsz * cand * cand), t, cand
+    return dev, desc, bsz, bst, best_t
 
 
 def natkey(s: str):
@@ -585,11 +606,12 @@ def staged_count(src, args) -> int:
         return 0
 
 
-def shared_bench(dev, margin: int, batch: int = BATCH) -> float:
+def shared_bench(dev, margin: int, batch: int = BATCH,
+                 tile: int = TILE) -> float:
     global _bench_sec
     if _bench_sec is None:
         try:
-            _bench_sec = benchmark(_model_desc, dev, margin, batch)
+            _bench_sec = benchmark(_model_desc, dev, margin, batch, tile)
         except Exception:
             _bench_sec = -1
     return _bench_sec
@@ -608,14 +630,14 @@ def fmt_clock(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def tile_count(wh) -> int:
+def tile_count(wh, tile: int = TILE) -> int:
     w, h = wh
-    return ((w + TILE - 1) // TILE) * ((h + TILE - 1) // TILE)
+    return ((w + tile - 1) // tile) * ((h + tile - 1) // tile)
 
 
-def tile_calls(wh, batch: int = BATCH) -> int:
+def tile_calls(wh, batch: int = BATCH, tile: int = TILE) -> int:
     """Batched model calls needed for one page at its real size."""
-    return (tile_count(wh) + batch - 1) // batch
+    return (tile_count(wh, tile) + batch - 1) // batch
 
 
 def sniff_pages(pages, extracted: bool, zin, pwd=None) -> list:
@@ -638,10 +660,10 @@ def sniff_pages(pages, extracted: bool, zin, pwd=None) -> list:
 
 
 def benchmark(desc, dev: torch.device, margin: int = MARGIN,
-              batch: int = BATCH) -> float:
+              batch: int = BATCH, tile: int = TILE) -> float:
     """Seconds per tile batch on this machine; the warmup pass pre-compiles."""
     dtype = next(desc.model.parameters()).dtype
-    ptile = TILE + 2 * margin
+    ptile = tile + 2 * margin
     ptile += (-ptile) % size_multiple(desc)
     x = torch.rand(batch, desc.input_channels, ptile, ptile,
                    device=dev, dtype=dtype)
@@ -708,10 +730,10 @@ def main():
     model_path = Path(args.model).expanduser() if args.model \
         else MODEL_DIR / MODEL_FILE
     if args.bench:
-        dev, desc, bsz, sec = pick_config(
+        dev, desc, bsz, bst, sec = pick_config(
             model_path, probe_devices(args.device), args.margin)
         print(json.dumps({
-            "dev": str(dev), "bs": bsz, "sec": sec,
+            "dev": str(dev), "bs": bsz, "tile": bst, "sec": sec,
             "fp16": next(desc.model.parameters()).dtype == torch.float16}))
         return
 
@@ -967,7 +989,7 @@ def run(src, args):
     # The supervisor's probe plan wins; without one (probe failed, an old
     # supervisor passed --bench-sec, worker run by hand) the worker times
     # the candidates itself.
-    desc, dev, bsz, bench = None, None, BATCH, -1.0
+    desc, dev, bsz, bst, bench = None, None, BATCH, TILE, -1.0
     if args.plan:
         try:
             plan = json.loads(args.plan)
@@ -976,21 +998,22 @@ def run(src, args):
                 _dml()  # import registers the backend
             desc = load_model(model_path, dev, bool(plan["fp16"]))
             bsz, bench = int(plan["bs"]), float(plan["sec"])
+            bst = int(plan.get("tile", TILE))
         except Exception:
             desc = None
     if desc is None:
-        dev, desc, bsz, bench = pick_config(
+        dev, desc, bsz, bst, bench = pick_config(
             model_path, probe_devices(args.device), args.margin)
     _model_desc = desc
     is_fp16 = next(desc.model.parameters()).dtype == torch.float16
     if dev.type == "cuda":
         torch.backends.cudnn.benchmark = True
     if bench < 0:
-        bench = shared_bench(dev, args.margin, bsz)
+        bench = shared_bench(dev, args.margin, bsz, bst)
     est = (SEC_PER_PAGE * (n - start_idx) if bench < 0
-           else sum(tile_calls(s, bsz) for s in sizes.values()) * bench)
+           else sum(tile_calls(s, bsz, bst) for s in sizes.values()) * bench)
     console.print(f"[dim]{n} pages on {dev_label(dev)}, "
-                  f"fp{16 if is_fp16 else 32}, batch {bsz}[/]")
+                  f"fp{16 if is_fp16 else 32}, batch {bsz}, tile {bst}[/]")
     console.print(f"[dim]{fmt_eta(est)} estimated[/]\n")
     t0 = time.monotonic()
     done = start_idx
@@ -1114,7 +1137,7 @@ def run(src, args):
             t1 = time.monotonic()
             rescued = False
             try:
-                res = upscale_tensor(x, _model_desc, TILE, args.margin, bsz)
+                res = upscale_tensor(x, _model_desc, bst, args.margin, bsz)
             except Fp16Overflow:
                 if clean_pages:
                     # After good pages this is device state, not the page:
@@ -1182,7 +1205,7 @@ def run(src, args):
                 # drop the fallback models with the process
                 drain(0)
                 raise Restart
-            per_tile = dt / tile_count((img.width, img.height))
+            per_tile = dt / tile_count((img.width, img.height), bst)
             best_tile = min(best_tile, per_tile)
             if clean_pages >= 3 and per_tile > 4 * best_tile and i + 1 < n:
                 # a worker that slows this much is swapping, not working
@@ -1263,7 +1286,7 @@ def run(src, args):
                   f"({time.monotonic() - t0:.0f}s, {n} pages, {size_mb:.0f} MB)")
 
 
-def probe(src, args, model_path, batch: int = BATCH):
+def probe(src, args, model_path, batch: int = BATCH, tile: int = TILE):
     """Remaining model work for one input, for the folder ETA.
     Returns (tile calls, pages left, already done)."""
     zin, tmp, raw_pages, extra, _ = open_input(src, args)
@@ -1287,7 +1310,8 @@ def probe(src, args, model_path, batch: int = BATCH):
         start_idx = len(kept)
         pwd = args.password.encode() if args.password else None
         sizes = sniff_pages(pages[start_idx:], tmp is not None, zin, pwd)
-        return sum(tile_calls(s, batch) for s in sizes), n - start_idx, False
+        return sum(tile_calls(s, batch, tile)
+                   for s in sizes), n - start_idx, False
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1302,8 +1326,10 @@ def queue_eta(files, args, model_path, plan):
         total, todo, src_bytes = 0.0, 0, 0
         for f in files:
             try:
-                calls, left, _ = probe(f, args, model_path,
-                                       plan["bs"] if plan else BATCH)
+                calls, left, _ = probe(
+                    f, args, model_path,
+                    plan["bs"] if plan else BATCH,
+                    plan.get("tile", TILE) if plan else TILE)
             except Exception:
                 continue
             if left:
