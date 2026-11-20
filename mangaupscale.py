@@ -831,9 +831,17 @@ def tune_once(args):
     process so the supervisor never holds gpu memory. None if the probe
     fails; workers then probe for themselves."""
     console.print("[dim]timing devices to find the fastest...[/]")
-    out = subprocess.run(
+    proc = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "--bench",
-         *worker_flags(args)], capture_output=True, text=True).stdout
+         *worker_flags(args)], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True)
+    try:
+        out, _ = proc.communicate()
+    except KeyboardInterrupt:
+        # without this the probe keeps running gpu work as an orphan
+        proc.kill()
+        proc.wait()
+        raise
     try:
         return json.loads(out.splitlines()[-1])
     except (IndexError, ValueError):
