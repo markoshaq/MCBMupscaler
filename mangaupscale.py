@@ -15,7 +15,9 @@
   ./mangaupscale.py book.cbr -o out.cbz
 
 Output is a .cbz next to the input unless -o is given.
-Uses CUDA, Apple Silicon (MPS), or CPU, whichever is available.
+A throwaway probe times every device torch can see (each CUDA/ROCm gpu,
+Intel XPU, Apple MPS, CPU) plus a batch-size sweep, and the workers run
+the fastest combo.
 """
 
 import os
@@ -235,11 +237,133 @@ def device(choice: str = "auto") -> torch.device:
         if not torch.cuda.is_available():
             die("cuda requested but not available")
         return torch.device("cuda")
-    if torch.cuda.is_available():  # NVIDIA or AMD ROCm (both expose as cuda)
-        return torch.device("cuda")
+    if choice == "xpu":
+        xpu = getattr(torch, "xpu", None)
+        if xpu is None or not xpu.is_available():
+            die("xpu requested but not available")
+        return torch.device("xpu")
+    if choice == "dml":
+        dml = _dml()
+        if dml is None or not dml.device_count():
+            die("dml requested but torch-directml is not installed")
+        return dml.device(0)
+    devs = candidate_devices()
+    return devs[0] if devs else torch.device("cpu")
+
+
+def _dml():
+    """torch_directml module, or None. Optional dep: it is the only
+    torch backend that reaches AMD/Intel/ARM gpus on Windows."""
+    try:
+        import torch_directml
+        return torch_directml
+    except ImportError:
+        return None
+
+
+def candidate_devices() -> list:
+    """Every accelerator torch can see: each NVIDIA/ROCm gpu, each Intel
+    gpu, Apple Silicon, any DirectML gpu. CPU is left out; callers add
+    it themselves."""
+    devs = [torch.device("cuda", i) for i in range(torch.cuda.device_count())] \
+        if torch.cuda.is_available() else []
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None and xpu.is_available():
+        devs += [torch.device("xpu", i) for i in range(xpu.device_count())]
     if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+        devs.append(torch.device("mps"))
+    dml = _dml()
+    if dml is not None:
+        devs += [dml.device(i) for i in range(dml.device_count())]
+    return devs
+
+
+def dev_label(dev) -> str:
+    # torch-directml devices show up as "privateuseone:N"; print dml:N
+    return str(dev).replace("privateuseone", "dml")
+
+
+def dev_sync(dev, y=None):
+    if dev.type == "mps":
+        torch.mps.synchronize()
+    elif dev.type == "cuda":
+        torch.cuda.synchronize()
+    elif dev.type == "xpu":
+        torch.xpu.synchronize()
+    elif y is not None:
+        y.reshape(-1)[0].item()  # directml runs lazily; force a readback
+
+
+def dev_clear(dev):
+    if dev.type == "mps":
+        torch.mps.empty_cache()
+    elif dev.type == "cuda":
+        torch.cuda.empty_cache()
+    elif dev.type == "xpu":
+        torch.xpu.empty_cache()
+
+
+def probe_devices(choice: str) -> list:
+    """Devices worth timing for a choice. Auto means all of them; cpu
+    joins unless a cuda or mps gpu is present (a cpu pass takes minutes
+    and never beats those anyway; xpu/dml igpus can lose to cpu)."""
+    if choice != "auto":
+        return [device(choice)]
+    devs = candidate_devices()
+    if not any(d.type in ("cuda", "mps") for d in devs):
+        devs.append(torch.device("cpu"))
+    return devs
+
+
+def batch_candidates(dev) -> list:
+    # mps shares memory with the OS, so big batches swap for minutes
+    # instead of erroring; cpu is already thread-parallel inside the op
+    if dev.type == "cpu":
+        return [1, 2, 4]
+    if dev.type == "mps":
+        return [1, 2, 4]
+    return [1, 2, 4, 8, 16]
+
+
+def pick_config(model_path, devs, margin):
+    """Time the model on each device, then sweep batch sizes on the
+    winner. Returns (device, desc, batch, sec per batch call).
+    cpu is timed only against xpu-class devices: one fp32 pass takes
+    minutes and never beats cuda or mps anyway."""
+    best = None
+    for dev in devs:
+        try:
+            desc = load_model(model_path, dev, prefer_fp16=dev.type != "cpu")
+            dt = next(desc.model.parameters()).dtype
+            # a real tile pass, not just a forward: pad, model, uint8 and
+            # the readback all have to work for a device to be usable
+            upscale_tensor(torch.rand(1, desc.input_channels, 64, 64,
+                                     device=dev, dtype=dt),
+                           desc, 64, margin, 1)
+            sec = benchmark(desc, dev, margin, BATCH)
+        except Exception:
+            continue
+        if best is None or sec < best[0]:
+            best = (sec, dev, desc)
+        else:
+            del desc
+            dev_clear(dev)
+    if best is None:
+        raise JobError("no device could run the model")
+    sec, dev, desc = best
+    best_rate, best_t, bsz = sec / BATCH, sec, BATCH
+    for cand in batch_candidates(dev):
+        if cand == BATCH:
+            continue
+        try:
+            t = benchmark(desc, dev, margin, cand)
+        except Exception:
+            if cand > bsz:
+                break  # a heavier batch only asks for more memory
+            continue
+        if t / cand < best_rate:
+            best_rate, best_t, bsz = t / cand, t, cand
+    return dev, desc, bsz, best_t
 
 
 def natkey(s: str):
@@ -463,18 +587,11 @@ def staged_count(src, args) -> int:
         return 0
 
 
-def shared_model(model_path, dev, prefer_fp16):
-    global _model_desc
-    if _model_desc is None:
-        _model_desc = load_model(model_path, dev, prefer_fp16)
-    return _model_desc
-
-
-def shared_bench(dev, margin: int) -> float:
+def shared_bench(dev, margin: int, batch: int = BATCH) -> float:
     global _bench_sec
     if _bench_sec is None:
         try:
-            _bench_sec = benchmark(_model_desc, dev, margin)
+            _bench_sec = benchmark(_model_desc, dev, margin, batch)
         except Exception:
             _bench_sec = -1
     return _bench_sec
@@ -498,9 +615,9 @@ def tile_count(wh) -> int:
     return ((w + TILE - 1) // TILE) * ((h + TILE - 1) // TILE)
 
 
-def tile_calls(wh) -> int:
+def tile_calls(wh, batch: int = BATCH) -> int:
     """Batched model calls needed for one page at its real size."""
-    return (tile_count(wh) + BATCH - 1) // BATCH
+    return (tile_count(wh) + batch - 1) // batch
 
 
 def sniff_pages(pages, extracted: bool, zin, pwd=None) -> list:
@@ -522,34 +639,23 @@ def sniff_pages(pages, extracted: bool, zin, pwd=None) -> list:
     return [s if s and s[0] * s[1] else med for s in raw]
 
 
-def benchmark(desc, dev: torch.device, margin: int = MARGIN) -> float:
+def benchmark(desc, dev: torch.device, margin: int = MARGIN,
+              batch: int = BATCH) -> float:
     """Seconds per tile batch on this machine; the warmup pass pre-compiles."""
     dtype = next(desc.model.parameters()).dtype
     ptile = TILE + 2 * margin
     ptile += (-ptile) % size_multiple(desc)
-    x = torch.rand(BATCH, desc.input_channels, ptile, ptile,
+    x = torch.rand(batch, desc.input_channels, ptile, ptile,
                    device=dev, dtype=dtype)
-
-    def sync():
-        if dev.type == "mps":
-            torch.mps.synchronize()
-        elif dev.type == "cuda":
-            torch.cuda.synchronize()
-
     with torch.inference_mode():
-        desc.model(x)
-        sync()
+        dev_sync(dev, desc.model(x))
         ts = []
         for _ in range(1 if dev.type == "cpu" else 2):
             t = time.monotonic()
-            desc.model(x)
-            sync()
+            dev_sync(dev, desc.model(x))
             ts.append(time.monotonic() - t)
     del x
-    if dev.type == "mps":
-        torch.mps.empty_cache()
-    elif dev.type == "cuda":
-        torch.cuda.empty_cache()
+    dev_clear(dev)
     return sum(ts) / len(ts)
 
 
@@ -562,8 +668,9 @@ def main():
                         "(.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz)")
     p.add_argument("-o", "--output", help="output .cbz path")
     p.add_argument("--model", help="model file (default: models/" + MODEL_FILE + ")")
-    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto",
-                   help="compute device (default: auto)")
+    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda", "xpu", "dml"],
+                   default="auto",
+                   help="compute device (default: auto, times all of them)")
     p.add_argument("--quality", type=int, default=QUALITY, metavar="N",
                    help="jpeg quality 1-100 (default 95)")
     p.add_argument("--margin", type=int, default=MARGIN, metavar="N",
@@ -578,6 +685,8 @@ def main():
     p.add_argument("--fresh", action="store_true", help="ignore staged progress and restart")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--bench", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--plan", help=argparse.SUPPRESS)
+    # an older supervisor may still pass this; accepted and ignored
     p.add_argument("--bench-sec", type=float, help=argparse.SUPPRESS)
     # some launchers hand the path over with a '-/' or '-~' prefix
     argv = [a[1:] if a.startswith(("-/", "-~")) else a for a in sys.argv[1:]]
@@ -601,9 +710,11 @@ def main():
     model_path = Path(args.model).expanduser() if args.model \
         else MODEL_DIR / MODEL_FILE
     if args.bench:
-        dev = device(args.device)
-        shared_model(model_path, dev, dev.type in ("cuda", "mps"))
-        print(shared_bench(dev, args.margin))
+        dev, desc, bsz, sec = pick_config(
+            model_path, probe_devices(args.device), args.margin)
+        print(json.dumps({
+            "dev": str(dev), "bs": bsz, "sec": sec,
+            "fp16": next(desc.model.parameters()).dtype == torch.float16}))
         return
 
     src = args.input
@@ -656,9 +767,9 @@ def main():
         except Restart:
             sys.exit(EXIT_RESTART)
 
-    bench = -1.0 if args.dry_run else bench_once(args)
+    plan = None if args.dry_run else tune_once(args)
     if len(files) > 1:
-        queue_eta(files, args, model_path, bench)
+        queue_eta(files, args, model_path, plan)
     if (not args.dry_run and sys.platform == "darwin"
             and shutil.which("caffeinate")):
         # an unattended queue should not lose the night to idle sleep
@@ -670,7 +781,7 @@ def main():
     for k, f in enumerate(files, 1):
         if len(files) > 1:
             console.print(f"[dim]file {k}/{len(files)}[/]")
-        rc = attempt(f) if args.dry_run else supervise(f, args, bench)
+        rc = attempt(f) if args.dry_run else supervise(f, args, plan)
         if rc == EXIT_DISK:
             sys.exit(1)
         if rc:
@@ -695,26 +806,27 @@ def worker_flags(args) -> list:
     return flags
 
 
-def bench_once(args) -> float:
-    """Seconds per tile batch, timed in a throwaway process so the
-    supervisor never holds gpu memory. -1 when it cannot be measured."""
-    console.print("[dim]timing the model...[/]")
+def tune_once(args):
+    """Fastest device/dtype/batch for this machine, probed in a throwaway
+    process so the supervisor never holds gpu memory. None if the probe
+    fails; workers then probe for themselves."""
+    console.print("[dim]timing devices to find the fastest...[/]")
     out = subprocess.run(
         [sys.executable, os.path.abspath(__file__), "--bench",
          *worker_flags(args)], capture_output=True, text=True).stdout
     try:
-        return float(out.split()[-1])
+        return json.loads(out.splitlines()[-1])
     except (IndexError, ValueError):
-        return -1.0
+        return None
 
 
-def supervise(src, args, bench: float) -> int:
+def supervise(src, args, plan) -> int:
     """Run one input in worker processes until it is done; returns the
     last worker's exit code."""
     base = [sys.executable, os.path.abspath(__file__), "--worker",
             *worker_flags(args)]
-    if bench > 0:
-        base.append(f"--bench-sec={bench}")
+    if plan:
+        base.append("--plan=" + json.dumps(plan))
     fresh = args.fresh
     strikes = 0
     for _ in range(MAX_RESTARTS):
@@ -752,6 +864,7 @@ def supervise(src, args, bench: float) -> int:
 
 
 def run(src, args):
+    global _model_desc
     tmp = None
     zin = None
 
@@ -772,11 +885,6 @@ def run(src, args):
         bail(f"output directory does not exist: {Path(dst).parent}")
 
     stage_dir = Path(str(dst) + ".staging")
-
-    dev = device(args.device)
-    prefer_fp16 = dev.type in ("cuda", "mps")  # fp16 on CPU is slower than fp32
-    if dev.type == "cuda":
-        torch.backends.cudnn.benchmark = True
 
     pwd = args.password.encode() if args.password else None
 
@@ -806,7 +914,6 @@ def run(src, args):
 
     console.print(
         f"\n[bold]{escape(Path(src).name)}[/] -> [cyan]4x detail[/] -> {escape(Path(dst).name)}")
-    console.print(f"[dim]{n} pages on {dev.type}[/]")
     free_gb = shutil.disk_usage(Path(dst).parent).free / 1e9
     if free_gb < Path(src).stat().st_size / 1e9 * 2:
         console.print(f"[yellow]warning: only {free_gb:.0f} GB free on {Path(dst).parent}[/]")
@@ -858,10 +965,34 @@ def run(src, args):
 
     if not model_path.exists():
         bail(f"missing model: {model_path}")
-    shared_model(model_path, dev, prefer_fp16)
-    bench = args.bench_sec or shared_bench(dev, args.margin)
+
+    # The supervisor's probe plan wins; without one (probe failed, an old
+    # supervisor passed --bench-sec, worker run by hand) the worker times
+    # the candidates itself.
+    desc, dev, bsz, bench = None, None, BATCH, -1.0
+    if args.plan:
+        try:
+            plan = json.loads(args.plan)
+            dev = torch.device(plan["dev"])
+            if dev.type == "privateuseone":
+                _dml()  # import registers the backend
+            desc = load_model(model_path, dev, bool(plan["fp16"]))
+            bsz, bench = int(plan["bs"]), float(plan["sec"])
+        except Exception:
+            desc = None
+    if desc is None:
+        dev, desc, bsz, bench = pick_config(
+            model_path, probe_devices(args.device), args.margin)
+    _model_desc = desc
+    is_fp16 = next(desc.model.parameters()).dtype == torch.float16
+    if dev.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    if bench < 0:
+        bench = shared_bench(dev, args.margin, bsz)
     est = (SEC_PER_PAGE * (n - start_idx) if bench < 0
-           else work_calls * bench)
+           else sum(tile_calls(s, bsz) for s in sizes.values()) * bench)
+    console.print(f"[dim]{n} pages on {dev_label(dev)}, "
+                  f"fp{16 if is_fp16 else 32}, batch {bsz}[/]")
     console.print(f"[dim]{fmt_eta(est)} estimated[/]\n")
     t0 = time.monotonic()
     done = start_idx
@@ -921,10 +1052,7 @@ def run(src, args):
             manifest_add(pi, arc, staged)
 
     def trim():
-        if dev.type == "mps":
-            torch.mps.empty_cache()
-        elif dev.type == "cuda":
-            torch.cuda.empty_cache()
+        dev_clear(dev)
 
     def rescue(name, x32):
         """fp16 overflowed on a clean device, so the page itself is the
@@ -944,7 +1072,6 @@ def run(src, args):
                 pass
         return None
 
-    is_fp16 = next(_model_desc.model.parameters()).dtype == torch.float16
     clean_pages = 0  # pages this process has upscaled without trouble
     best_tile = float("inf")
 
@@ -989,14 +1116,14 @@ def run(src, args):
             t1 = time.monotonic()
             rescued = False
             try:
-                res = upscale_tensor(x, _model_desc, TILE, args.margin, BATCH)
+                res = upscale_tensor(x, _model_desc, TILE, args.margin, bsz)
             except Fp16Overflow:
                 if clean_pages:
                     # After good pages this is device state, not the page:
                     # the same page comes out clean in a new process.
                     drain(0)
                     console.print(
-                        f"[yellow]{dev.type} output went non-finite on "
+                        f"[yellow]{dev_label(dev)} output went non-finite on "
                         f"{escape(name)}; restarting the worker[/]")
                     raise Restart
                 rescued = True
@@ -1062,7 +1189,7 @@ def run(src, args):
             if clean_pages >= 3 and per_tile > 4 * best_tile and i + 1 < n:
                 # a worker that slows this much is swapping, not working
                 drain(0)
-                console.print(f"[yellow]{dev.type} slowed to "
+                console.print(f"[yellow]{dev_label(dev)} slowed to "
                               f"{per_tile / best_tile:.0f}x; "
                               "restarting the worker[/]")
                 raise Restart
@@ -1138,7 +1265,7 @@ def run(src, args):
                   f"({time.monotonic() - t0:.0f}s, {n} pages, {size_mb:.0f} MB)")
 
 
-def probe(src, args, model_path):
+def probe(src, args, model_path, batch: int = BATCH):
     """Remaining model work for one input, for the folder ETA.
     Returns (tile calls, pages left, already done)."""
     zin, tmp, raw_pages, extra, _ = open_input(src, args)
@@ -1162,7 +1289,7 @@ def probe(src, args, model_path):
         start_idx = len(kept)
         pwd = args.password.encode() if args.password else None
         sizes = sniff_pages(pages[start_idx:], tmp is not None, zin, pwd)
-        return sum(tile_calls(s) for s in sizes), n - start_idx, False
+        return sum(tile_calls(s, batch) for s in sizes), n - start_idx, False
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1170,20 +1297,21 @@ def probe(src, args, model_path):
             zin.close()
 
 
-def queue_eta(files, args, model_path, bench: float):
+def queue_eta(files, args, model_path, plan):
     """One-line ETA for a whole folder run; best effort, never fatal."""
     try:
         console.print(f"[dim]scanning {len(files)} archives...[/]")
         total, todo, src_bytes = 0.0, 0, 0
         for f in files:
             try:
-                calls, left, _ = probe(f, args, model_path)
+                calls, left, _ = probe(f, args, model_path,
+                                       plan["bs"] if plan else BATCH)
             except Exception:
                 continue
             if left:
                 todo += 1
                 src_bytes += Path(f).stat().st_size
-                total += calls * bench if bench > 0 else left * SEC_PER_PAGE
+                total += calls * plan["sec"] if plan else left * SEC_PER_PAGE
         if total > 0:
             console.print(f"[dim]queue estimate: {fmt_eta(total)} "
                           f"for {todo} files[/]")

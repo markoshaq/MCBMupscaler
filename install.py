@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Set up mangaupscale: venv, the right torch build for the gpu,
+the model file, a ~/.local/bin launcher, and a device probe.
+
+  python install.py
+"""
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+VENV = ROOT / ".venv"
+MODEL = ROOT / "models" / "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors"
+MODEL_URL = ("https://huggingface.co/easygoing0114/AI_upscalers"
+             "/resolve/main/" + MODEL.name)
+ROCM = os.environ.get("MANGAUPSCALE_ROCM", "rocm6.4")
+
+
+def venv_python() -> Path:
+    exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    return VENV / exe
+
+
+def run(cmd):
+    print("+", " ".join(str(c) for c in cmd), flush=True)
+    subprocess.run([str(c) for c in cmd], check=True)
+
+
+def gpu_vendors() -> set:
+    if sys.platform == "darwin":
+        return {"apple"}
+    found = set()
+    if os.name == "nt":
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_VideoController).Name"],
+                capture_output=True, text=True, timeout=30).stdout.lower()
+            for name, vendor in (("nvidia", "nvidia"), ("radeon", "amd"),
+                                 ("amd", "amd"), ("intel", "intel")):
+                if name in out:
+                    found.add(vendor)
+        except Exception:
+            pass
+        return found
+    # linux: pci vendor ids on display-class (0x03xx) devices
+    for dev in Path("/sys/bus/pci/devices").glob("*"):
+        try:
+            if not (dev / "class").read_text().strip().startswith("0x03"):
+                continue
+            v = (dev / "vendor").read_text().strip()
+            found.add({"0x10de": "nvidia", "0x1002": "amd",
+                       "0x8086": "intel"}.get(v, v))
+        except OSError:
+            continue
+    return found
+
+
+def torch_steps(vendors: set) -> list:
+    """Extra pip steps so the right torch build lands in the venv.
+    PyPI torch already carries CUDA (win/linux), MPS (mac) and XPU.
+    AMD needs a nudge: ROCm wheels on linux, DirectML on windows.
+    A windows box without nvidia gets directml too; it is the only
+    torch path to intel/amd/arm gpus there."""
+    if "amd" in vendors and "nvidia" not in vendors:
+        if os.name == "nt":
+            return [["pip", "install", "torch-directml"]]
+        return [["pip", "install", "torch", "--index-url",
+                 f"https://download.pytorch.org/whl/{ROCM}"]]
+    if os.name == "nt" and "nvidia" not in vendors:
+        return [["pip", "install", "torch-directml"]]
+    return []
+
+
+def fetch_model():
+    if MODEL.exists():
+        return
+    MODEL.parent.mkdir(exist_ok=True)
+    print(f"downloading {MODEL.name} (~140 MB)")
+    try:
+        urllib.request.urlretrieve(MODEL_URL, str(MODEL) + ".part")
+        os.replace(str(MODEL) + ".part", MODEL)
+    except Exception as e:
+        Path(str(MODEL) + ".part").unlink(missing_ok=True)
+        print(f"model download failed ({e}); put it in models/ yourself")
+
+
+def link_local():
+    """~/.local/bin/mangaupscale as a wrapper with absolute paths."""
+    if os.name == "nt":
+        return
+    bindir = Path.home() / ".local" / "bin"
+    try:
+        bindir.mkdir(parents=True, exist_ok=True)
+        tgt = bindir / "mangaupscale"
+        tgt.write_text(
+            "#!/bin/sh\n"
+            f'exec "{venv_python()}" "{ROOT / "mangaupscale.py"}" "$@"\n')
+        tgt.chmod(0o755)
+        if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
+            print(f"note: {bindir} is not on PATH; add it or call "
+                  f"{ROOT / 'mangaupscale'} directly")
+    except OSError:
+        pass
+
+
+def self_check(py: Path):
+    """Run the real device probe once so the user sees what got picked."""
+    if not MODEL.exists():
+        print("model file missing; put it in models/ before running")
+        return
+    print("probing devices (about a minute)...", flush=True)
+    out = subprocess.run(
+        [str(py), str(ROOT / "mangaupscale.py"), "--bench"],
+        capture_output=True, text=True).stdout
+    try:
+        plan = json.loads(out.splitlines()[-1])
+        print(f"picked {plan['dev'].replace('privateuseone', 'dml')}, "
+              f"fp{16 if plan['fp16'] else 32}, batch {plan['bs']}")
+    except Exception:
+        print("probe did not finish; it retries on the first upscale")
+
+
+def main():
+    if sys.version_info < (3, 9):
+        sys.exit("python 3.9+ required")
+    vendors = gpu_vendors()
+    print(f"system: {platform.system()} {platform.machine()}, "
+          f"gpu: {', '.join(sorted(vendors)) or 'none found'}")
+    if not VENV.exists():
+        try:
+            run([sys.executable, "-m", "venv", VENV])
+        except subprocess.CalledProcessError:
+            sys.exit("venv failed; on debian/ubuntu install python3-venv")
+    py = venv_python()
+    if subprocess.run([str(py), "-m", "pip", "--version"],
+                      capture_output=True).returncode:
+        # venvs made by `uv` ship without pip
+        if subprocess.run([str(py), "-m", "ensurepip"],
+                          capture_output=True).returncode:
+            print("no pip in existing .venv; recreating it")
+            shutil.rmtree(VENV, ignore_errors=True)
+            run([sys.executable, "-m", "venv", VENV])
+    run([py, "-m", "pip", "install", "--upgrade", "pip"])
+    for step in torch_steps(vendors):
+        run([py, "-m"] + step)
+    run([py, "-m", "pip", "install", "-r", ROOT / "requirements.txt"])
+    fetch_model()
+    link_local()
+    self_check(py)
+    print(f"\ndone. run:  mangaupscale book.cbz\n"
+          f"or:         {ROOT / 'mangaupscale'} book.cbz")
+
+
+if __name__ == "__main__":
+    main()

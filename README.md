@@ -2,39 +2,49 @@
 
 Point it at a comic archive and get every page back 4x sharper:
 .cbz, .zip, .cbr, .rar, .cb7, .7z, .cbt, .tar, .gz. Uses the
-IllustrationJaNai V3 detail model on CUDA, Apple Silicon (MPS), or CPU.
+IllustrationJaNai V3 detail model on the fastest device it can find:
+NVIDIA/ROCm CUDA, Intel XPU, Apple MPS, DirectML, or CPU.
+
+## Install
+
+```
+git clone https://github.com/markoshaq/mangaupscale
+cd mangaupscale
+python install.py
+```
+
+The installer makes `.venv`, detects your gpu (NVIDIA gets PyPI cuda
+torch, AMD-on-Linux gets ROCm torch, other Windows gpus get
+torch-directml), downloads the model into `models/`, puts a
+`mangaupscale` launcher in `~/.local/bin`, and probes the hardware so
+you see what it picked.
 
 ## Run it
 
-Install [uv](https://docs.astral.sh/uv/), put the model file in
-`models/` (gitignored):
-
 ```
-4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors
+mangaupscale book.cbz
 ```
 
-(find it on OpenModelDB), then:
+(or `./mangaupscale book.cbz` / `mangaupscale.bat book.cbz` inside the
+repo; `uv run mangaupscale.py book.cbz` also still works)
 
-```
-uv run mangaupscale.py book.cbz
-```
+Output lands next to the input as `book.4x.cbz`; `-o out.cbz` picks
+the name. `--model` points at other spandrel models.
 
-First run pulls the Python deps. Output lands next to the input as
-`book.4x.cbz`; `-o out.cbz` picks the name. With pip instead:
-`pip install -r requirements.txt`, then `python mangaupscale.py book.cbz`.
-`--model` points at other spandrel models.
-
-A folder works too: `uv run mangaupscale.py ./manga/` upscales every
-archive inside in name order and prints a time estimate for the whole
-queue first. A bad file is reported and skipped; finished `.4x.cbz`
-outputs are detected and skipped on rerun, so the same command doubles
-as the resume path.
+A folder works too: `mangaupscale ./manga/` upscales every archive
+inside in name order and prints a time estimate for the whole queue
+first. A bad file is reported and skipped; finished `.4x.cbz` outputs
+are detected and skipped on rerun, so the same command doubles as the
+resume path.
 
 ## Options
 
 - `--pages 10-40` upscales a slice (1-based, archive order), handy for
   a test run on a big book.
-- `--device auto|cpu|mps|cuda` picks the hardware.
+- `--device auto|cpu|mps|cuda|xpu|dml` picks the hardware. `auto`
+  times every device torch sees (each NVIDIA/ROCm gpu, Intel gpu,
+  Apple Silicon, DirectML gpu, cpu) plus a batch-size sweep, then
+  runs the fastest.
 - `--quality N` sets jpeg quality 1-100 (default 95).
 - `--margin N` sets tile context in px (default 8); raise it if pages
   show seams.
@@ -68,9 +78,15 @@ On macOS the run holds off idle sleep (closing the lid still sleeps).
 - Page order follows the archive: zip keeps central-directory order,
   extracted formats fall back to filename sort since extraction loses
   the stored order.
-- NVIDIA: PyPI `torch` is CPU only. For CUDA install torch from the
-  PyTorch index first:
-  `pip install torch --index-url https://download.pytorch.org/whl/cu126`
+- Manual setup instead of `install.py`: `pip install -r
+  requirements.txt` covers NVIDIA, Intel and Apple Silicon. AMD needs
+  an extra step: ROCm torch on Linux
+  (`pip install torch --index-url https://download.pytorch.org/whl/rocm6.4`),
+  `torch-directml` on Windows (it pins an older torch; that is fine).
+  `MANGAUPSCALE_ROCM` overrides the ROCm index in install.py.
+- The model lives in `models/` (gitignored). install.py fetches it;
+  by hand, it is `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
+  from OpenModelDB or HuggingFace.
 
 Reading the output? [MCBMreader](https://github.com/markoshaq/MCBMR)
 opens cbz/cbr/rar/7z/tar/pdf in the browser.

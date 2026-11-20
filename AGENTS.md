@@ -5,20 +5,22 @@
 `mangaupscale.py`: a single-file CLI that upscales every page of a comic
 archive (.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz) 4x with the
 IllustrationJaNai V3 detail model through spandrel.
-Runs on CUDA, Apple Silicon (MPS), or CPU. Companion project to the
+Runs on CUDA (NVIDIA or AMD ROCm), Intel XPU, Apple Silicon (MPS),
+DirectML (torch-directml, optional: any gpu on Windows), or CPU.
+Companion project to the
 MCBMreader comic reader.
 
 ## Run it
 
 ```bash
 cd /Users/marko/MCBMupscaler
-uv run mangaupscale.py book.cbz
-uv run mangaupscale.py book.cbr -o out.cbz
-uv run mangaupscale.py ./folder/   # every archive inside, in name order
+python install.py          # once: venv, gpu torch, model, launcher
+./mangaupscale book.cbz
+./mangaupscale ./folder/   # every archive inside, in name order
 ```
 
-Or with pip: `pip install -r requirements.txt` then
-`python mangaupscale.py book.cbz`.
+Or without install.py: `uv run mangaupscale.py book.cbz`, or
+`pip install -r requirements.txt` then `python mangaupscale.py book.cbz`.
 
 The model file must sit in `models/` (gitignored):
 `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
@@ -32,10 +34,15 @@ passthrough.
 
 - `mangaupscale.py` - everything: arg parsing, archive in/out, staged
   tiled GPU upscale, rich progress display
+- `install.py` - stdlib-only setup: venv, gpu-vendor detection (sysfs
+  on linux, WMI on windows), per-vendor torch build, model download,
+  `~/.local/bin` launcher, device probe
+- `mangaupscale` / `mangaupscale.bat` - launchers: .venv python if
+  install.py ran, else `uv run`
 - `requirements.txt` - pip fallback deps; the script also carries PEP 723
   inline metadata so `uv run` resolves deps without a project file
 - `models/` - gitignored, holds the safetensors weights
-- `.venv/` - gitignored uv environment
+- `.venv/` - gitignored environment
 
 ## How it works
 
@@ -78,9 +85,12 @@ passthrough.
   unreadable pages are recorded with `"file": null` so the manifest
   stays contiguous for resume.
 - Ctrl-C reaches supervisor and worker; the supervisor kills a worker
-  that has not exited within 5s. `--bench` and `--bench-sec` are
-  internal: the batch time is measured once in a throwaway process and
-  handed to workers.
+  that has not exited within 5s. `--bench` is internal: a throwaway
+  process runs `pick_config()`, which times every candidate device
+  (each cuda gpu, xpu, mps, cpu) and sweeps batch sizes on the winner.
+  The result is passed to workers as `--plan` json (dev, fp16, bs,
+  sec); a worker without a plan probes for itself. `--bench-sec` is
+  still parsed so workers spawned by an older supervisor keep working.
 - Free disk space is checked against staged output before zipping and
   projected in-loop, so ENOSPC mid-run is unlikely.
 

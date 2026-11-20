@@ -1,0 +1,6 @@
+#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -x "$here/.venv/bin/python" ]; then
+    exec "$here/.venv/bin/python" "$here/mangaupscale.py" "$@"
+fi
+exec uv run "$here/mangaupscale.py" "$@"
