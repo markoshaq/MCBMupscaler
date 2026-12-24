@@ -716,10 +716,11 @@ def staged_pages(stage_dir: Path, want: dict):
 
 
 def staged_count(src, args) -> int:
-    """Manifest lines for an input: how the supervisor sees progress."""
+    """Staged page entries for an input: how the supervisor sees progress.
+    The manifest's first line is the settings head, not a page."""
     try:
         manifest = Path(out_path(src, args) + ".staging") / "manifest.jsonl"
-        return len(manifest.read_text().splitlines())
+        return max(0, len(manifest.read_text().splitlines()) - 1)
     except OSError:
         return 0
 
@@ -1099,6 +1100,7 @@ def supervise(src, args, plan, pos=None) -> int:
         base.append("--plan=" + json.dumps(plan))
     fresh = args.fresh
     strikes = 0
+    restarts = 0
     # a password on the command line sits in the process list for hours;
     # the worker picks it up from the environment instead, along with
     # the queue position it prints in its header
@@ -1107,7 +1109,7 @@ def supervise(src, args, plan, pos=None) -> int:
         env["MANGAUPSCALE_PWD"] = args.password
     if pos:
         env["MU_QUEUE"] = pos
-    for _ in range(MAX_RESTARTS):
+    while restarts < MAX_RESTARTS:
         before = staged_count(src, args)
         proc = subprocess.Popen(
             base + (["--fresh"] if fresh else []) + ["--", str(src)],
@@ -1126,19 +1128,24 @@ def supervise(src, args, plan, pos=None) -> int:
             raise
         if rc in (130, -2):
             raise KeyboardInterrupt
+        grew = staged_count(src, args) > before
         if rc == EXIT_CRASH or rc < 0:
             # a gpu error or a kill for memory is worth another worker,
             # but two in a row without a new page is a real failure
-            strikes = 0 if staged_count(src, args) > before else strikes + 1
+            strikes = 0 if grew else strikes + 1
             if strikes == 2:
                 return rc
             console.print("[yellow]worker stopped unexpectedly; "
                           "restarting it[/]")
-        elif rc != EXIT_RESTART:
+        elif rc == EXIT_RESTART:
+            # a planned restart costs a torch import and a model load,
+            # so only one that staged nothing new counts against the cap
+            restarts = 0 if grew else restarts + 1
+        else:
             return rc
         fresh = False  # a restart must keep what the last worker staged
     console.print(f"[red]{escape(Path(src).name)}: gave up after "
-                  f"{MAX_RESTARTS} restarts[/]")
+                  f"{MAX_RESTARTS} fruitless restarts[/]")
     return 1
 
 
