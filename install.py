@@ -5,6 +5,7 @@ the model file, a ~/.local/bin launcher, and a device probe.
   python install.py
 """
 
+import hashlib
 import json
 import os
 import platform
@@ -19,6 +20,7 @@ VENV = ROOT / ".venv"
 MODEL = ROOT / "models" / "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors"
 MODEL_URL = ("https://huggingface.co/easygoing0114/AI_upscalers"
              "/resolve/main/" + MODEL.name)
+MODEL_SHA256 = "87badd2462ec4fe9a4d6a1e971d27cabb17540961ac588a534a7f6e0b9e135cd"
 ROCM = os.environ.get("MANGAUPSCALE_ROCM", "rocm6.4")
 
 
@@ -67,26 +69,38 @@ def torch_steps(vendors: set) -> list:
     PyPI torch already carries CUDA (win/linux), MPS (mac) and XPU.
     AMD needs a nudge: ROCm wheels on linux, DirectML on windows.
     A windows box without nvidia gets directml too; it is the only
-    torch path to intel/amd/arm gpus there."""
+    torch path to intel/amd/arm gpus there. --upgrade because a cpu
+    torch from an earlier install has to be replaced, not kept."""
     if "amd" in vendors and "nvidia" not in vendors:
         if os.name == "nt":
-            return [["pip", "install", "torch-directml"]]
-        return [["pip", "install", "torch", "--index-url",
+            return [["pip", "install", "--upgrade", "torch-directml"]]
+        return [["pip", "install", "--upgrade", "torch", "--index-url",
                  f"https://download.pytorch.org/whl/{ROCM}"]]
     if os.name == "nt" and "nvidia" not in vendors:
-        return [["pip", "install", "torch-directml"]]
+        return [["pip", "install", "--upgrade", "torch-directml"]]
     return []
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def fetch_model():
     if MODEL.exists():
-        return
+        if sha256(MODEL) == MODEL_SHA256:
+            return
+        print("model file is corrupt or truncated; downloading again")
+        MODEL.unlink()
     MODEL.parent.mkdir(exist_ok=True)
-    print(f"downloading {MODEL.name} (~140 MB)")
+    print(f"downloading {MODEL.name} (16 MB)")
     try:
         urllib.request.urlretrieve(MODEL_URL, str(MODEL) + ".part")
-        if Path(str(MODEL) + ".part").stat().st_size < 50_000_000:
-            raise OSError("download too small, probably an error page")
+        if sha256(Path(str(MODEL) + ".part")) != MODEL_SHA256:
+            raise OSError("checksum mismatch")
         os.replace(str(MODEL) + ".part", MODEL)
     except Exception as e:
         Path(str(MODEL) + ".part").unlink(missing_ok=True)
@@ -113,14 +127,16 @@ def link_local():
 
 
 def self_check(py: Path):
-    """Run the real device probe once so the user sees what got picked."""
+    """Run the real device probe once so the user sees what got picked.
+    The probe writes the timing cache, so the first upscale reuses it."""
     if not MODEL.exists():
         print("model file missing; put it in models/ before running")
         return
-    print("probing devices (about a minute)...", flush=True)
+    print("timing devices (a few minutes, once; the result is cached)...",
+          flush=True)
     out = subprocess.run(
         [str(py), str(ROOT / "mangaupscale.py"), "--bench"],
-        capture_output=True, text=True).stdout
+        stdout=subprocess.PIPE, text=True).stdout
     try:
         plan = json.loads(out.splitlines()[-1])
         print(f"picked {plan['dev'].replace('privateuseone', 'dml')}, "
