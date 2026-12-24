@@ -13,7 +13,7 @@ MCBMreader comic reader.
 ## Run it
 
 ```bash
-cd /Users/marko/MCBMupscaler
+cd MCBMupscaler
 python install.py          # once: venv, gpu torch, model, launcher
 ./mcbmupscaler book.cbz
 ./mcbmupscaler ./folder/   # every archive inside, in name order
@@ -155,7 +155,7 @@ No AI slop. Specifically:
 
 ## Git
 
-- Repo: `github.com/markoshaq/MCBMupscaler` (private).
+- Repo: `github.com/markoshaq/MCBMupscaler`.
 - Commits happen automatically when work is done (see global rules); never push, tag, or open PRs unless explicitly asked.
 - Commit messages: Conventional Commits (`<type>: imperative subject`, lowercase after the colon, ~72 chars; types feat/fix/refactor/docs/test/chore/ci/perf, no scope, body only for the why; version bumps `chore: release X.Y.Z`). No trailers, no boilerplate.
 - NEVER add AI attribution: no "Generated with", "Co-Authored-By", tool or model names, or bot identities in commits, tags, PRs, or code comments.
