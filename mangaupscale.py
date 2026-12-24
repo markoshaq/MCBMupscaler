@@ -555,8 +555,9 @@ class JobError(Exception):
 
 def completion_meta(dst) -> dict:
     """The completion record a finished cbz carries in its comment,
-    or None. The entry count is checked so a truncated copy, a half-
-    written file or a re-zipped book does not pass with stale metadata."""
+    or {} when missing or unreadable. The entry count is checked so a
+    truncated copy, a half-written file or a re-zipped book does not
+    pass with stale metadata."""
     try:
         with zipfile.ZipFile(dst) as zf:
             meta = json.loads(zf.comment)

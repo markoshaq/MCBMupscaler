@@ -77,6 +77,8 @@ fast in any reader. Staged pages follow the book if you move the
 folder. A rerun with different settings (quality, margin, pages,
 model) stops with a message instead of discarding them, and a
 finished output only counts as finished when the settings match too.
+An unreadable staging manifest stops the run the same way rather
+than guessing.
 
 The upscale runs in a worker process. If the gpu starts returning NaN
 or slows to a crawl, the worker exits and a new one resumes from the

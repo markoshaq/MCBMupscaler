@@ -95,13 +95,15 @@ flag passthrough.
   Do not keep fallback models loaded: on an 8 GB machine that swapped
   the run to a standstill.
 - A worker that dies another way (exception, killed for memory) is
-  restarted too, unless two in a row stage nothing new.
+  restarted too, unless two in a row stage nothing new. `EXIT_RESTART`
+  respawns are free while they keep staging pages and stop after 200
+  fruitless ones in a row.
 - The manifest head (`stage_head()`) holds file name, size, page
   count, model name and the settings that change output. A mismatch
-  is a `JobError`, never a silent wipe; only `--fresh` discards staged
-  pages. `--dry-run` must not write to the staging dir. Skipped
-  unreadable pages are recorded with `"file": null` so the manifest
-  stays contiguous for resume.
+  or an unreadable manifest is a `JobError`, never a silent wipe;
+  only `--fresh` discards staged pages. `--dry-run` must not write to
+  the staging dir. Skipped unreadable pages are recorded with
+  `"file": null` so the manifest stays contiguous for resume.
 - Ctrl-C reaches supervisor and worker; the supervisor kills a worker
   that has not exited within 5s. `--bench` is internal: a throwaway
   process runs `pick_config()`, which times every candidate device
