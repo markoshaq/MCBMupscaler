@@ -70,12 +70,14 @@ def torch_steps(vendors: set) -> list:
     AMD needs a nudge: ROCm wheels on linux, DirectML on windows.
     A windows box without nvidia gets directml too; it is the only
     torch path to intel/amd/arm gpus there. --upgrade because a cpu
-    torch from an earlier install has to be replaced, not kept."""
+    torch from an earlier install has to be replaced, not kept.
+    spandrel imports torchvision at load time, so it must come from
+    the same index as torch or the pair mismatches and crashes."""
     if "amd" in vendors and "nvidia" not in vendors:
         if os.name == "nt":
             return [["pip", "install", "--upgrade", "torch-directml"]]
-        return [["pip", "install", "--upgrade", "torch", "--index-url",
-                 f"https://download.pytorch.org/whl/{ROCM}"]]
+        return [["pip", "install", "--upgrade", "torch", "torchvision",
+                 "--index-url", f"https://download.pytorch.org/whl/{ROCM}"]]
     if os.name == "nt" and "nvidia" not in vendors:
         return [["pip", "install", "--upgrade", "torch-directml"]]
     return []

@@ -163,7 +163,7 @@ Put `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors` in
 On AMD Linux, install ROCm torch before the rest:
 
 ```sh
-pip install torch --index-url https://download.pytorch.org/whl/rocm6.4
+pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.4
 pip install -r requirements.txt
 ```
 
