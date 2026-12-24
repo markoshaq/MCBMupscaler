@@ -175,6 +175,14 @@ def main():
           "mismatch: bails with a --fresh hint")
     check(manifest.exists(), "mismatch: staged pages kept")
 
+    # --- an unreadable manifest bails instead of discarding staged pages
+    manifest.write_text("not json\n")
+    r = run_worker("big.cbz", tmp, plan)
+    out = r.stdout + r.stderr
+    check(r.returncode != 0 and "unreadable" in out and "--fresh" in out,
+          "corrupt-manifest: bails with a --fresh hint")
+    check(manifest.exists(), "corrupt-manifest: staged pages kept")
+
     # --- dry run writes nothing
     make_cbz("dry.cbz", [("page01.jpg", jpg())], xml=False)
     r = run_cli(["dry.cbz", "--dry-run"], tmp)
