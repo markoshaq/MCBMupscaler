@@ -72,6 +72,9 @@ def run_worker(book, cwd, plan, extra=(), timeout=600):
 
 def get_plan(cwd):
     out = run_cli(["--bench"], cwd)
+    if out.returncode != 0 or not out.stdout.strip():
+        print(out.stderr[-4000:])
+        raise SystemExit("bench probe failed")
     return json.loads(out.stdout.splitlines()[-1])
 
 
