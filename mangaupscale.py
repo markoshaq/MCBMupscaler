@@ -688,16 +688,24 @@ def staged_pages(stage_dir: Path, want: dict):
     """(reusable pages, settings that differ) from a staging manifest.
 
     Names are compared without their folder, so moving the book or this
-    repo keeps the progress. An unreadable manifest counts as empty."""
+    repo keeps the progress. A missing manifest counts as no progress;
+    an unreadable one raises, since staged pages may sit beside it and
+    a guess must never discard them."""
     # manifests written before these keys existed ran with the defaults
     old = {"pages": None, "margin": MARGIN, "jpeg_png": False}
     try:
         lines = (stage_dir / "manifest.jsonl").read_text().splitlines()
+    except OSError:
+        return [], []
+    if not lines:
+        return [], []
+    try:
         head = json.loads(lines[0])
         for k in ("src", "model"):
             head[k] = Path(head[k]).name
     except Exception:
-        return [], []
+        raise JobError("staged manifest is unreadable; "
+                       "use --fresh to discard it")
     diff = [k for k, v in want.items() if head.get(k, old.get(k)) != v]
     if diff:
         return [], diff
@@ -1269,8 +1277,11 @@ def run(src, args, pos=None):
     # Staged output: pages land as files in dst.staging while the cbz is
     # assembled at the end, so a crash leaves resumable progress behind.
     manifest_path = stage_dir / "manifest.jsonl"
-    manifest_pages, diff = staged_pages(stage_dir, head) \
-        if stage_dir.exists() and not args.fresh else ([], [])
+    try:
+        manifest_pages, diff = staged_pages(stage_dir, head) \
+            if stage_dir.exists() and not args.fresh else ([], [])
+    except JobError as e:
+        bail(str(e))
     if diff:
         # hours of pages may sit in there: never discard them on a guess
         what = ", ".join("page count" if k == "n" else k for k in diff)
