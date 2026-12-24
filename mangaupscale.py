@@ -1310,7 +1310,7 @@ def run(src, args, pos=None):
     pool = ThreadPoolExecutor(1)
     prep = ThreadPoolExecutor(1)
     pending = []
-    samples = []
+    samples = deque(maxlen=12)  # per-page timings for the eta window
     prep_map = {}
 
     def prepare(i):
@@ -1364,21 +1364,27 @@ def run(src, args, pos=None):
     def trim():
         dev_clear(dev)
 
-    def rescue(name, x32):
+    def rescue(name, arr):
         """fp16 overflowed on a clean device, so the page itself is the
         trigger: fp32 on the device, then cpu. Small batches keep the
         fp32 activations inside the memory the fp16 path was using."""
         tries = [(dev, 2)] if is_fp16 else []
         if dev.type != "cpu":
             tries.append((torch.device("cpu"), 1))
+        if not tries:
+            return None  # already fp32 on cpu: nothing left to retry with
+        arr32 = arr.astype(np.float32) / 255.0
+        base = torch.from_numpy(arr32).permute(2, 0, 1).unsqueeze(0)
         for d, batch in tries:
             console.print(f"[yellow]non-finite output on {escape(name)}; "
                           f"retrying fp32 on {d.type}[/]")
             trim()
             try:
                 desc = load_model(model_path, d, prefer_fp16=False)
-                return upscale_tensor(x32.to(d), desc, TILE, args.margin, batch)
-            except Fp16Overflow:
+                return upscale_tensor(base.to(d), desc, TILE, args.margin, batch)
+            except Exception:
+                # Fp16Overflow, but also OOM or a driver fault: the next
+                # fallback is smaller and on a different device
                 pass
         return None
 
@@ -1400,32 +1406,36 @@ def run(src, args, pos=None):
 
             if err == "read":
                 done += 1
-                if not args.quiet:
-                    console.print(
-                        f"[yellow]{done:>{w}}/{n}  unreadable page "
-                        f"{escape(name)}, skipping[/]")
+                # a warning, not progress: even --quiet shows it
+                console.print(
+                    f"[yellow]{done:>{w}}/{n}  unreadable page "
+                    f"{escape(name)}, skipping[/]")
                 # recorded without a file, so a resume does not stop here
                 drain(0)
                 manifest_add(i, name, None)
                 continue
             if img is None:
                 done += 1
-                if not args.quiet:
-                    console.print(
-                        f"[yellow]{done:>{w}}/{n}  unreadable page "
-                        f"{escape(name)}, copying as-is[/]")
+                console.print(
+                    f"[yellow]{done:>{w}}/{n}  unreadable page "
+                    f"{escape(name)}, copying as-is[/]")
                 pending.append((pool.submit(store_raw, i, name, data), i))
                 drain()
                 continue
 
-            arr = np.asarray(img, dtype=np.float32) / 255.0
-            x32 = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(dev)
-            x = x32.half() if is_fp16 else x32
+            # the page crosses to the device as uint8: a quarter of the
+            # bytes of fp32, and the fp32 copy of the input never exists.
+            # np.array copies: PIL buffers are read-only and torch
+            # warns about them even though nothing writes here
+            arr = np.array(img)
+            x = (torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+                 .to(dev).to(torch.float16 if is_fp16 else torch.float32)
+                 .mul_(1 / 255))
 
             t1 = time.monotonic()
             rescued = False
             try:
-                res = upscale_tensor(x, _model_desc, bst, args.margin, bsz)
+                res = upscale_tensor(x, desc, bst, args.margin, bsz)
             except Fp16Overflow:
                 if clean_pages:
                     # After good pages this is device state, not the page:
@@ -1436,7 +1446,7 @@ def run(src, args, pos=None):
                         f"{escape(name)}; restarting the worker[/]")
                     raise Restart
                 rescued = True
-                res = rescue(name, x32)
+                res = rescue(name, arr)
             if res is None:
                 # nothing produced a finite page; ship it at source size
                 # rather than lose the volume
@@ -1451,7 +1461,7 @@ def run(src, args, pos=None):
                     raise Restart
                 continue
             dt = time.monotonic() - t1
-            scale = _model_desc.scale
+            scale = desc.scale
             pending.append((pool.submit(store, i, name, res), i))
             # at most one encode stays in flight: it overlaps the next
             # page's upscale without hoarding tensors
@@ -1459,36 +1469,20 @@ def run(src, args, pos=None):
 
             done += 1
             clean_pages += not rescued
-            del x, x32, res
+            del x, arr, res
             trim()
             if done % 16 == 0:
                 free_b = shutil.disk_usage(Path(dst).parent).free
-                if free_b < staged_bytes[0] / done * (n - done) * 1.2:
+                if free_b < staged_bytes / done * (n - done) * 1.2:
                     drain(0)
                     die("not enough disk for projected output", EXIT_DISK)
             elapsed = time.monotonic() - t0
             samples.append((img.width * img.height, time.monotonic() - t_iter))
-            win = samples[-12:]
-            rate = sum(d for _, d in win) / sum(p for p, _ in win)
+            rate = sum(d for _, d in samples) / sum(p for p, _ in samples)
             eta = max(0.0, rate * px_left)
             if not args.quiet:
-                left = (f"{done:>{w}}/{n}  {name}  {img.width}x{img.height} -> "
-                        f"{img.width * scale}x{img.height * scale}")
-                right = (f"{dt:>6.1f}s  elapsed {fmt_clock(elapsed):>8}  "
-                         f"eta {fmt_clock(eta):>8}")
-                gap = console.width - cell_len(left) - cell_len(right)
-                if gap < 2:  # name too long for this terminal: middle-truncate it
-                    keep = max(4, console.width - cell_len(right) - cell_len(
-                        f"{done:>{w}}/{n}    {img.width}x{img.height} -> "
-                        f"{img.width * scale}x{img.height * scale}") - 3)
-                    if cell_len(name) > keep:
-                        name = name[: keep // 2] + "…" + name[-(keep - keep // 2):]
-                    left = (f"{done:>{w}}/{n}  {name}  {img.width}x{img.height} -> "
-                            f"{img.width * scale}x{img.height * scale}")
-                    gap = max(1, console.width - cell_len(left) - cell_len(right))
-                console.print(
-                    f"[dim]{escape(left)}[/]{' ' * gap}"
-                    f"[green]{right[:7]}[/][dim]{right[7:]}[/]")
+                progress_line(done, w, n, name, img.width, img.height,
+                              scale, dt, elapsed, eta)
             if rescued and i + 1 < n:
                 # drop the fallback models with the process
                 drain(0)
