@@ -257,7 +257,8 @@ def encode_page(img: Image.Image, name: str, quality: int = QUALITY,
             img = img.convert("RGB")
         img.save(buf, "PNG")
         return name, buf.getvalue()
-    out_name = name if ext in (".jpg", ".jpeg") else str(PurePosixPath(name).with_suffix(".jpg"))
+    out_name = name if ext in (".jpg", ".jpeg") \
+        else str(PurePosixPath(name).with_suffix(".jpg"))
     if img.mode != "RGB":
         img = img.convert("RGB")
     img.save(buf, "JPEG", quality=quality, subsampling=0)
@@ -736,6 +737,33 @@ def fmt_clock(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def progress_line(done: int, w: int, n: int, name: str, iw: int, ih: int,
+                  scale: int, dt: float, elapsed: float, eta: float):
+    """One terminal line per page: position, name, sizes left-aligned,
+    timing right-aligned. A name too long for the terminal gets
+    middle-truncated so the timing column never wraps."""
+    dims = f"{iw}x{ih} -> {iw * scale}x{ih * scale}"
+    took = f"{dt:>6.1f}s"
+    clock = (f"  elapsed {fmt_clock(elapsed):>8}  eta {fmt_clock(eta):>8}")
+    right = took + clock
+    left = f"{done:>{w}}/{n}  {name}  {dims}"
+    gap = console.width - cell_len(left) - cell_len(right)
+    if gap < 2:
+        keep = max(4, console.width - cell_len(right)
+                   - cell_len(f"{done:>{w}}/{n}    {dims}") - 3)
+        if cell_len(name) > keep:
+            name = name[: keep // 2] + "…" + name[-(keep - keep // 2):]
+        left = f"{done:>{w}}/{n}  {name}  {dims}"
+        gap = console.width - cell_len(left) - cell_len(right)
+        if gap < 1:
+            # even the fixed parts overflow a narrow terminal; the page
+            # dimensions are the first thing to go
+            left = f"{done:>{w}}/{n}  {name}"
+            gap = max(1, console.width - cell_len(left) - cell_len(right))
+    console.print(f"[dim]{escape(left)}[/]{' ' * gap}"
+                  f"[green]{took}[/][dim]{clock}[/]")
+
+
 def tile_count(wh, tile: int = TILE) -> int:
     w, h = wh
     return ((w + tile - 1) // tile) * ((h + tile - 1) // tile)
@@ -793,12 +821,14 @@ def benchmark(desc, dev: torch.device, margin: int = MARGIN,
 def main():
     p = argparse.ArgumentParser(
         prog="mangaupscale",
-        description="Upscale every page in a comic archive (4x IllustrationJaNai V3 detail)")
+        description="Upscale every page in a comic archive "
+                    "(4x IllustrationJaNai V3 detail)")
     p.add_argument("input", nargs="?",
                    help="input archive or folder of archives "
                         "(.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz)")
     p.add_argument("-o", "--output", help="output .cbz path")
-    p.add_argument("--model", help="model file (default: models/" + MODEL_FILE + ")")
+    p.add_argument("--model", help="model file (default: the IllustrationJaNai "
+                                   "V3 detail model in models/)")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda", "xpu", "dml"],
                    default="auto",
                    help="compute device (default: auto, times all of them)")
@@ -887,28 +917,39 @@ def main():
     if not args.dry_run and not model_path.exists():
         die(f"missing model: {model_path}")
 
-    def attempt(f):
+    def attempt(f, pos=None):
+        # pos is the "k/n" queue position string, only set in folder runs
+        prefix = f"[{pos}] " if pos else ""
         try:
-            run(f, args)
+            run(f, args, pos)
             return 0
         except Restart:
             raise
         except JobError as e:
-            console.print(f"[red]{escape(Path(f).name)}: "
+            console.print(f"[red]{prefix}{escape(Path(f).name)}: "
                           f"{escape(str(e))}[/]")
         except Exception as e:
-            console.print(f"[red]{escape(Path(f).name)}: "
+            console.print(f"[red]{prefix}{escape(Path(f).name)}: "
                           f"{escape(type(e).__name__ + ': ' + str(e))}[/]")
             return EXIT_CRASH
         return 1
 
     if args.worker:
         try:
-            sys.exit(attempt(src))
+            sys.exit(attempt(src, os.environ.get("MU_QUEUE")))
         except Restart:
             sys.exit(EXIT_RESTART)
 
-    plan = None if args.dry_run else tune_once(args)
+    # which inputs are already finished is knowable from the output zips
+    # alone; a fully finished run never spawns the bench process at all
+    done_fast = {}
+    if not args.dry_run:
+        for f in files:
+            done_fast[f] = fast_complete(out_path(f, args), f,
+                                         model_path, args)
+    plan = None
+    if not args.dry_run and not all(done_fast.values()):
+        plan = tune_once(args, model_path)
     if len(files) > 1:
         queue_eta(files, args, model_path, plan)
     if (not args.dry_run and sys.platform == "darwin"
@@ -1550,34 +1591,34 @@ def scan_input(src, args, model_path, batch: int = BATCH, tile: int = TILE):
         return sum(tile_calls(s, batch, tile)
                    for s in sizes), n - start_idx, False
     finally:
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if zin is not None:
-            zin.close()
+        close_input(zin, tmp)
 
 
 def queue_eta(files, args, model_path, plan):
-    """One-line ETA for a whole folder run; best effort, never fatal."""
+    """One-line ETA for a whole folder run; best effort, never fatal.
+    Non-zip archives have to be extracted to count their pages, so the
+    scan runs a few probes in parallel."""
+    def scan(f):
+        try:
+            return f, scan_input(f, args, model_path,
+                            plan["bs"] if plan else BATCH,
+                            plan.get("tile", TILE) if plan else TILE)
+        except Exception:
+            return f, (0, 0, False)
+
     try:
         console.print(f"[dim]scanning {len(files)} archives...[/]")
         total, todo, src_bytes = 0.0, 0, 0
-        for f in files:
-            try:
-                calls, left, _ = probe(
-                    f, args, model_path,
-                    plan["bs"] if plan else BATCH,
-                    plan.get("tile", TILE) if plan else TILE)
-            except Exception:
-                continue
-            if left:
-                todo += 1
-                src_bytes += Path(f).stat().st_size
-                total += calls * plan["sec"] if plan else left * SEC_PER_PAGE
+        with ThreadPoolExecutor(min(4, len(files))) as scans:
+            for f, (calls, left, _) in scans.map(scan, files):
+                if left:
+                    todo += 1
+                    src_bytes += Path(f).stat().st_size
+                    total += calls * plan["sec"] if plan else left * SEC_PER_PAGE
         if total > 0:
             console.print(f"[dim]queue estimate: {fmt_eta(total)} "
-                          f"for {todo} files[/]")
-        # 4x jpeg pages have come out near 8x the source archive size
-        need = src_bytes * 8
+                          f"for {todo} file{'s' if todo != 1 else ''}[/]")
+        need = src_bytes * OUT_RATIO
         free_b = shutil.disk_usage(Path(files[0]).parent).free
         if need > free_b:
             console.print(
