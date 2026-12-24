@@ -1,118 +1,202 @@
 # MCBMupscaler
 
-Point it at a comic archive and get every page back 4x sharper:
-.cbz, .zip, .cbr, .rar, .cb7, .7z, .cbt, .tar, .gz. Uses the
-IllustrationJaNai V3 detail model on the fastest device it can find:
-NVIDIA/ROCm CUDA, Intel XPU, Apple Silicon (MPS), DirectML, or CPU.
+MCBMupscaler (Marko's Comic Book & Manga Upscaler) upscales every page
+in a comic or manga archive 4x and writes a new `.cbz`. It uses the
+IllustrationJaNai V3 detail model through spandrel.
 
-## Install
+Input formats: `.cbz`, `.zip`, `.cbr`, `.rar`, `.cb7`, `.7z`, `.cbt`,
+`.tar`, `.gz`, `.tgz`.
 
-```
-git clone https://github.com/markoshaq/MCBMupscaler
+Devices: NVIDIA CUDA, AMD ROCm, Intel XPU, Apple Silicon (MPS),
+DirectML on Windows, or CPU.
+
+It pairs with [MCBMreader](https://github.com/markoshaq/MCBMreader),
+a browser-based reader for the finished books.
+
+What it does:
+
+- Upscales one archive or a folder of them.
+- Picks the fastest local device after a one-time timing pass.
+- Resumes interrupted runs from the last finished page.
+- Keeps `ComicInfo.xml` and other non-image files in the output.
+
+You need Python 3.9 or newer. The code is MIT; the default model is
+CC BY-NC 4.0, which allows non-commercial use only and requires
+attribution.
+
+## Quickstart
+
+### macOS or Linux
+
+```sh
+git clone https://github.com/markoshaq/MCBMupscaler.git
 cd MCBMupscaler
-python install.py
+python3 install.py
+./mcbmupscaler book.cbz
 ```
 
-Needs Python 3.9+. The installer creates `.venv`, detects your gpu
-and installs the right torch build (PyPI cuda wheels for NVIDIA,
-ROCm wheels for AMD on Linux, torch-directml for other Windows
-gpus), downloads the model into `models/` and verifies its checksum,
-puts a `mcbmupscaler` launcher in `~/.local/bin`, and times your
-hardware once so you see what it picked.
+### Windows
 
-## Run it
-
-```
-mcbmupscaler book.cbz
+```bat
+git clone https://github.com/markoshaq/MCBMupscaler.git
+cd MCBMupscaler
+py -3 install.py
+.\mcbmupscaler.bat book.cbz
 ```
 
-Or from the repo: `./mcbmupscaler book.cbz` on macOS/Linux,
-`mcbmupscaler.bat book.cbz` on Windows, `uv run mcbmupscaler.py
-book.cbz` anywhere uv is installed. Output lands next to the input
-as `book.4x.cbz`; `-o out.cbz` picks the name and `--model` points at
-other spandrel models.
+The installer creates `.venv`, picks the torch build for your gpu,
+downloads the default model into `models/`, checks its SHA-256, and
+times your hardware once; this can take minutes. On macOS and Linux
+it also writes a `mcbmupscaler` launcher to `~/.local/bin`.
 
-The first run on a machine times every device torch sees plus a batch
-and tile sweep, which takes minutes on slow hardware. The result is
-cached in the user cache dir (`~/Library/Caches/mcbmupscaler` on
-macOS, `~/.cache/mcbmupscaler` on Linux, `%LOCALAPPDATA%\mcbmupscaler`
-on Windows) and reused until torch, the model or the margin changes.
-A removed gpu heals itself (the worker notices and re-times); a new
-one waits for `--reprobe`.
+The finished file lands next to the input as `book.4x.cbz`.
 
-A folder works too: `mcbmupscaler ./manga/` upscales every archive
-inside in name order and prints a time estimate for the whole queue
-first. A bad file is reported and skipped; finished `.4x.cbz` outputs
-are detected and skipped on rerun, so the same command doubles as the
-resume path. Non-zip archives get extracted once for the scan and once
-for the upscale itself; already-finished books skip both.
+## Usage
+
+```sh
+./mcbmupscaler book.cbz              # one archive
+./mcbmupscaler ./manga/              # every archive in a folder
+./mcbmupscaler book.cbr -o out.cbz   # choose the output name
+./mcbmupscaler book.cbz --pages 1-5  # test a page range
+```
+
+On Windows, use `mcbmupscaler.bat` instead of `./mcbmupscaler`. If the
+launcher is on your `PATH`, use `mcbmupscaler` from any directory.
+
+A folder run processes its archives in natural name order and prints a
+time estimate for the queue. A bad archive is reported and skipped.
+Already finished `.4x.cbz` files are skipped on rerun.
+
+Output pages are jpeg at quality 95 by default. PNG pages stay lossless
+unless `--jpeg-png` is set. Non-image files such as `ComicInfo.xml`
+pass through unchanged. Pages are stored without zip compression
+because JPEG and PNG data is already compressed.
 
 ## Options
 
-- `--pages 10-40` upscales a slice (1-based, archive order), handy
-  for a test run on a big book.
-- `--device auto|cpu|mps|cuda|xpu|dml` picks the hardware. `auto`
-  times every device torch sees (each NVIDIA/ROCm gpu, Intel gpu,
-  Apple Silicon, DirectML gpu, cpu) plus a batch and tile sweep,
-  then runs the fastest.
-- `--quality N` sets jpeg quality 1-100 (default 95).
-- `--margin N` sets tile context in px (default 8); raise it if pages
-  show seams.
-- `--password` decrypts encrypted archives and passes through to
-  rar/7z extractors.
-- `--jpeg-png` encodes png pages as jpeg too; default keeps them
-  lossless. Non-image files (ComicInfo.xml etc.) pass through either
-  way.
-- `--quiet` hides per-page progress. `--dry-run` prints the plan and
-  exits. `--fresh` discards staged progress. `--reprobe` re-times the
-  devices instead of using the cache.
+| Option | What it does |
+| --- | --- |
+| `-o`, `--output PATH` | Choose the output `.cbz` path. Not valid for folder input. |
+| `--model PATH` | Use another spandrel model. |
+| `--device auto\|cpu\|mps\|cuda\|xpu\|dml` | Pick the compute device. `auto` times the available devices and uses the fastest. |
+| `--quality N` | Set jpeg quality from 1 to 100. Default: 95. |
+| `--margin N` | Set tile context in pixels. Default: 8. Raise it if pages show seams. |
+| `--pages A-B` | Upscale only pages A through B, 1-based in archive order. Applies to each input. |
+| `--password PASSWORD` | Open encrypted zip, rar, or 7z archives. |
+| `--jpeg-png` | Encode PNG pages as jpeg too. |
+| `--quiet` | Hide per-page progress. |
+| `--dry-run` | Print what would run without writing anything. |
+| `--fresh` | Discard staged progress and start over. |
+| `--reprobe` | Time the devices again instead of using the cache. |
 
 ## Interrupting and resuming
 
-Interrupt it whenever. Finished pages stage in `<output>.staging/`
-with a `manifest.jsonl` index, then zip into `<output>.partial`
-renamed on success. Rerun the same command to resume where it left
-off; `--fresh` starts over. Pages write ZIP_STORED so the cbz reads
-fast in any reader. Staged pages follow the book if you move the
-folder. A rerun with different settings (quality, margin, pages,
-model) stops with a message instead of discarding them, and a
-finished output only counts as finished when the settings match too.
-An unreadable staging manifest stops the run the same way rather
-than guessing.
+You can interrupt a run. Finished pages are already in
+`<output>.staging/`, indexed by `manifest.jsonl`. Rerun the same command
+and MCBMupscaler resumes where it stopped. When the book finishes, the
+pages are zipped into `<output>.partial` and renamed to the final file.
+A crash never leaves a partial cbz behind as if it were complete.
 
-The upscale runs in a worker process. If the gpu starts returning NaN
-or slows to a crawl, the worker exits and a new one resumes from the
-staged pages. A page that still fails in a new process is retried in
-fp32, then on cpu, then copied as-is. On macOS the run holds off idle
-sleep (closing the lid still sleeps).
+Completion depends on the input, page count, model, quality, margin,
+page range, and PNG setting. If you rerun with different settings, the
+old output or staging directory does not count as finished. Use
+`--fresh` when you want to discard staged pages.
 
-Two simultaneous runs pointed at the same output are not guarded
-against: they share one staging dir and trip over each other. Point
-them at different folders.
+Do not point two simultaneous runs at the same output. They share one
+staging directory and interfere with each other.
 
-## Before you run
+A page that cannot be decoded or upscaled is copied as-is when its
+bytes can be read. The run reports it and continues.
 
-- rar/7z/tar/gz need one extractor on PATH: `unar`, `unrar`, `rar`,
-  `7z`/`7zz`/`7za`, `bsdtar`, or `tar` (macOS/Windows ship `tar`).
-  Format comes from magic bytes, not the extension. PDFs are rejected.
-- Page order follows the archive: zip keeps central-directory order,
-  extracted formats fall back to filename sort since extraction loses
-  the stored order.
-- Transparency is flattened onto white before upscaling; the model is
-  3-channel.
-- Manual setup instead of `install.py`: `pip install -r
-  requirements.txt` covers NVIDIA, Intel and Apple Silicon. AMD needs
-  an extra step: ROCm torch on Linux
-  (`pip install torch --index-url https://download.pytorch.org/whl/rocm6.4`),
-  `torch-directml` on Windows (it pins an older torch; that is fine).
-  `MCBMUPSCALER_ROCM` overrides the ROCm index in install.py.
-- The model lives in `models/` (gitignored). install.py fetches it;
-  by hand, it is `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
-  from OpenModelDB or HuggingFace.
+A 4x book can be several times larger than the source archive. The run
+checks free disk space as pages finish and again before writing the
+output.
 
-Reading the output? [MCBMreader](https://github.com/markoshaq/MCBMreader)
-opens cbz/cbr/rar/7z/tar/pdf in the browser.
+## Archive support
 
-## License
+Zip-based formats (`.cbz`, `.zip`) are read directly. Rar, 7z, tar, and
+gz inputs need one extractor on `PATH`: `unar`, `unrar`, `rar`, `7z`,
+`7zz`, `7za`, `bsdtar`, or `tar`. macOS and Windows already ship `tar`.
 
-MIT; see [LICENSE](LICENSE).
+The input format comes from magic bytes, not the extension. PDF input is
+rejected. Zip pages keep central-directory order. Extracted formats use
+natural filename order because extraction loses the stored order.
+
+Transparent pixels are flattened onto white before upscaling. The model
+takes three color channels.
+
+## Hardware and setup details
+
+Python 3.9 or newer is required.
+
+`install.py` handles the torch differences:
+
+- NVIDIA uses the CUDA wheels from PyPI.
+- AMD on Linux uses the ROCm torch wheels.
+- Windows systems without an NVIDIA gpu use torch-directml.
+- Apple Silicon uses MPS in the standard macOS torch wheel.
+- Intel XPU uses the standard torch wheel where supported.
+
+The first run times each device torch can see, then sweeps batch and
+tile sizes on the fastest one. This can take minutes on slow hardware.
+The result is cached in `~/Library/Caches/mcbmupscaler` on macOS,
+`~/.cache/mcbmupscaler` on Linux, and `%LOCALAPPDATA%\mcbmupscaler` on
+Windows. Use `--reprobe` after changing hardware or drivers.
+
+`MCBMUPSCALER_ROCM` changes the ROCm torch index used by `install.py`.
+It defaults to `rocm6.4`.
+
+### Manual installation
+
+Use `install.py` when possible because it picks the torch build,
+downloads the model, and checks it. To do it by hand:
+
+```sh
+pip install -r requirements.txt
+python mcbmupscaler.py book.cbz
+```
+
+Put `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors` in
+`models/` first. The installer downloads it from
+[Hugging Face](https://huggingface.co/easygoing0114/AI_upscalers/resolve/main/4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors).
+
+On AMD Linux, install ROCm torch before the rest:
+
+```sh
+pip install torch --index-url https://download.pytorch.org/whl/rocm6.4
+pip install -r requirements.txt
+```
+
+On Windows without an NVIDIA gpu, install `torch-directml` as well. It
+pins an older torch version; that is expected.
+
+With [uv](https://docs.astral.sh/uv/) installed and the model already in
+`models/`, this also works without creating `.venv`:
+
+```sh
+uv run mcbmupscaler.py book.cbz
+```
+
+## Troubleshooting
+
+- `missing model`: run `python install.py`, or put the exact model file
+  in `models/`.
+- `could not extract archive`: install `unar` or `7z`, or pass the
+  archive password with `--password`.
+- `staged progress was made with a different ...`: rerun with the old
+  settings, or use `--fresh` to discard the staged pages.
+- The wrong device was picked: force one with `--device`, or run
+  `--reprobe` after a driver or hardware change.
+- Nothing seems to happen on the first run: the one-time device timing
+  can take minutes before the first page starts.
+
+## Model and code licenses
+
+The MCBMupscaler code is MIT licensed. See [LICENSE](LICENSE).
+
+The default IllustrationJaNai weights are by
+[the-database](https://github.com/the-database/MangaJaNai) and licensed
+[CC BY-NC 4.0](https://github.com/the-database/MangaJaNai/blob/main/LICENSE).
+They are downloaded at install time, not vendored in this repository.
+That license requires attribution and allows non-commercial use only.
+Review it before redistributing the weights or using them commercially.
