@@ -98,7 +98,9 @@ def fetch_model():
     MODEL.parent.mkdir(exist_ok=True)
     print(f"downloading {MODEL.name} (16 MB)")
     try:
-        urllib.request.urlretrieve(MODEL_URL, str(MODEL) + ".part")
+        with urllib.request.urlopen(MODEL_URL, timeout=120) as r, \
+                open(str(MODEL) + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
         if sha256(Path(str(MODEL) + ".part")) != MODEL_SHA256:
             raise OSError("checksum mismatch")
         os.replace(str(MODEL) + ".part", MODEL)
