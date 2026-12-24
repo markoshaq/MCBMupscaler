@@ -923,9 +923,6 @@ def main():
     else:
         files = [src]
 
-    if not args.dry_run and not model_path.exists():
-        die(f"missing model: {model_path}")
-
     def attempt(f, pos=None):
         # pos is the "k/n" queue position string, only set in folder runs
         prefix = f"[{pos}] " if pos else ""
@@ -956,12 +953,14 @@ def main():
         for f in files:
             done_fast[f] = fast_complete(out_path(f, args), f,
                                          model_path, args)
-    plan = None
-    if not args.dry_run and not all(done_fast.values()):
-        plan = tune_once(args, model_path)
-    if len(files) > 1:
+    # finished inputs skip without the model file; only real work needs it
+    todo = not args.dry_run and not all(done_fast.values())
+    if todo and not model_path.exists():
+        die(f"missing model: {model_path}")
+    plan = tune_once(args, model_path) if todo else None
+    if len(files) > 1 and (args.dry_run or todo):
         queue_eta(files, args, model_path, plan)
-    if (not args.dry_run and sys.platform == "darwin"
+    if (todo and sys.platform == "darwin"
             and shutil.which("caffeinate")):
         # an unattended queue should not lose the night to idle sleep
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
