@@ -119,9 +119,10 @@ def link_local():
     try:
         bindir.mkdir(parents=True, exist_ok=True)
         tgt = bindir / "mcbmupscaler"
+        # the repo launcher already knows the venv-then-uv fallback
         tgt.write_text(
             "#!/bin/sh\n"
-            f'exec "{venv_python()}" "{ROOT / "mcbmupscaler.py"}" "$@"\n')
+            f'exec "{ROOT / "mcbmupscaler"}" "$@"\n')
         tgt.chmod(0o755)
         if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
             print(f"note: {bindir} is not on PATH; add it or call "
