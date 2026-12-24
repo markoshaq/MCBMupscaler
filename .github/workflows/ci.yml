@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: compile check
+        run: python -m py_compile mcbmupscaler.py install.py test_mcbmupscaler.py
+      - name: install deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt
+      - name: fetch model
+        run: |
+          mkdir -p models
+          curl -fL -o "models/$MODEL_FILE" "$MODEL_URL"
+          echo "$SHA256  models/$MODEL_FILE" | sha256sum -c
+        env:
+          MODEL_FILE: 4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors
+          MODEL_URL: https://huggingface.co/easygoing0114/AI_upscalers/resolve/main/4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors
+          SHA256: 87badd2462ec4fe9a4d6a1e971d27cabb17540961ac588a534a7f6e0b9e135cd
+      - name: behavior tests
+        run: python test_mcbmupscaler.py
+        timeout-minutes: 45
