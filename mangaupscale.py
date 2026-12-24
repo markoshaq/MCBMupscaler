@@ -468,7 +468,7 @@ def extract_cmd(tool: str, exe: str, tmp: str, src: str,
         if password:
             cmd.append(f"-p{password}")
         return cmd + [src, tmp + os.sep]
-    if tool == "7z":
+    if tool in ("7z", "7zz", "7za"):
         cmd = [exe, "x", f"-o{tmp}", "-y", "-bso0", "-bsp0"]
         if password:
             cmd.append(f"-p{password}")
@@ -483,7 +483,8 @@ def extract_cmd(tool: str, exe: str, tmp: str, src: str,
 
 def extract_archive(src: str, tmp: str, password: str = None):
     """Extract a rar/7z/tar/gz archive into tmp via external extractors."""
-    for tool in ("unar", "unrar", "rar", "7z", "bsdtar", "tar"):
+    tools = ("unar", "unrar", "rar", "7z", "7zz", "7za", "bsdtar", "tar")
+    for tool in tools:
         exe = shutil.which(tool)
         if not exe:
             continue
@@ -496,10 +497,13 @@ def extract_archive(src: str, tmp: str, password: str = None):
         if ok:
             return
         for p in Path(tmp).iterdir():  # clear partial files before next tool
-            shutil.rmtree(p) if p.is_dir() else p.unlink()
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
     why = "wrong password?" if password else "encrypted? try --password"
     raise JobError(
-        f"could not extract archive with unar, unrar, rar, 7z, bsdtar, or tar ({why})")
+        f"could not extract archive with {', '.join(tools[:-1])}, or tar ({why})")
 
 
 def arcname(name: str) -> str:
@@ -530,7 +534,7 @@ def collect_extracted_pages(tmp: str):
         root = kids[0]  # extractor made a containing dir
     pages, extra = [], []
     for p in sorted(root.rglob("*"), key=lambda p: natkey(str(p.relative_to(root)))):
-        if not p.is_file():
+        if not p.is_file() or p.is_symlink():
             continue
         rel = p.relative_to(root).as_posix()
         if is_junk(rel):
@@ -800,6 +804,8 @@ def main():
         src = os.path.expanduser(src.strip().strip("'\""))
         if not Path(src).exists() and Path(src.lstrip("-")).exists():
             src = src.lstrip("-")
+    elif not args.password:
+        args.password = os.environ.get("MANGAUPSCALE_PWD")
     if not Path(src).exists():
         die(f"no such file: {src}")
 
@@ -993,10 +999,19 @@ def supervise(src, args, plan, pos=None) -> int:
         base.append("--plan=" + json.dumps(plan))
     fresh = args.fresh
     strikes = 0
+    # a password on the command line sits in the process list for hours;
+    # the worker picks it up from the environment instead, along with
+    # the queue position it prints in its header
+    env = dict(os.environ)
+    if args.password:
+        env["MANGAUPSCALE_PWD"] = args.password
+    if pos:
+        env["MU_QUEUE"] = pos
     for _ in range(MAX_RESTARTS):
         before = staged_count(src, args)
         proc = subprocess.Popen(
-            base + (["--fresh"] if fresh else []) + ["--", str(src)])
+            base + (["--fresh"] if fresh else []) + ["--", str(src)],
+            env=env)
         try:
             rc = proc.wait()
         except KeyboardInterrupt:
