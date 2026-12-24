@@ -26,9 +26,9 @@ The model file must sit in `models/` (gitignored):
 `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
 
 `.rar`/`.7z`/`.tar`/`.gz` input needs one extractor on PATH: `unar`,
-`unrar`, `rar`, `7z`, `bsdtar`, or `tar` (macOS and Windows already ship
-`tar`). Encrypted rar/7z get the password via `--password` flag
-passthrough.
+`unrar`, `rar`, `7z`/`7zz`/`7za`, `bsdtar`, or `tar` (macOS and Windows
+already ship `tar`). Encrypted rar/7z get the password via `--password`
+flag passthrough.
 
 ## Files
 
@@ -52,19 +52,37 @@ passthrough.
 - Upscale runs in tiles (TILE/MARGIN/BATCH) to bound GPU memory and
   assembles into a preallocated uint8 numpy array, so host memory stays
   bounded too. fp16 is probed with a random tensor and falls back to
-  fp32 if it produces NaN.
+  fp32 if it produces NaN. The page crosses to the device as uint8 and
+  is scaled there, so the fp32 copy of the input never exists; rescue()
+  rebuilds one from the uint8 array when it needs it.
 - Upscaled pages are staged as files in `<output>.staging/` with a
   `manifest.jsonl` index, then zipped in one pass into a `.partial`
   file renamed on success. A crash keeps the staging dir; rerunning
   the same command resumes where it left off (`--fresh` restarts).
+- The finished cbz carries a json comment (`build_output()`): entry
+  count plus the `stage_head()` settings. `output_complete()` trusts
+  it only when the count matches reality, so a skipped page or a
+  settings change both correctly count as not finished. Outputs from
+  before the comment fall back to plain entry count. `fast_complete()`
+  answers the same question without opening the input at all (the
+  comment pins the archive by name and size), because extraction
+  formats cost a full unpack just to be skipped. The supervisor runs
+  it before spawning anything, so a finished book skips in milliseconds.
+- torch and spandrel import lazily through `need_torch()`: they cost
+  seconds, and a skip, a dry run, `--help` or the supervisor's own
+  scan should not pay that. Bare global references only resolve after
+  `need_torch()` fills the module globals (module `__getattr__` does
+  not fire for bare names, do not use it). The bench key avoids torch
+  for the same reason; `from __future__ import annotations` keeps the
+  type hints from forcing the import.
 - One encode stays in flight on a single-thread pool and the next
   page's decode runs on a second thread, so neither stalls the GPU.
   PIL conversion and encoding happen inside the pool thread.
 - Non-image files in the input (ComicInfo.xml etc.) pass through to the
   output unchanged. PNG pages stay lossless unless `--jpeg-png`.
 - A folder input queues every archive inside in natural name order
-  (`JobError` skips bad ones). Finished `<name>.4x.cbz` outputs are
-  detected by zip entry count and skipped on rerun.
+  (`JobError` skips bad ones). The queue scan probes archives in a
+  small thread pool because extractor formats unpack fully per probe.
 - The main process is a supervisor and never touches the GPU.
   `supervise()` runs each input in a `--worker` subprocess (`run()`).
   MPS has returned NaN partway through long runs on pages that upscale
@@ -87,10 +105,16 @@ passthrough.
 - Ctrl-C reaches supervisor and worker; the supervisor kills a worker
   that has not exited within 5s. `--bench` is internal: a throwaway
   process runs `pick_config()`, which times every candidate device
-  (each cuda gpu, xpu, mps, cpu) and sweeps batch sizes on the winner.
-  The result is passed to workers as `--plan` json (dev, fp16, bs,
-  sec); a worker without a plan probes for itself. `--bench-sec` is
-  still parsed so workers spawned by an older supervisor keep working.
+  (each cuda gpu, xpu, mps, cpu) and sweeps batch and tile sizes on
+  the winner. The probe takes minutes on slow hardware, so `--bench`
+  writes the plan to a per-user cache file (`bench_cache_path()`)
+  keyed by torch version, model and margin; `tune_once()` reads it
+  instead of probing again, and `--reprobe` forces a re-time. Hardware
+  is not in the key: a plan whose device is gone fails to load in the
+  worker, which reprobes and rewrites the cache itself. The plan is
+  passed to workers as `--plan` json (dev, fp16, bs, tile, sec); a
+  worker without a plan probes for itself. `--bench-sec` is still
+  parsed so workers spawned by an older supervisor keep working.
 - Free disk space is checked against staged output before zipping and
   projected in-loop, so ENOSPC mid-run is unlikely.
 
@@ -98,7 +122,9 @@ passthrough.
 
 - Python 3.9+. Stdlib plus torch, spandrel, pillow, numpy, rich. No other
   deps.
-- Keep it one file unless it genuinely outgrows ~600 lines.
+- Keep it one file: `uv run mangaupscale.py` depends on the PEP 723
+  inline metadata, and single-file distribution is a feature. Organize
+  with sections inside the file instead of splitting.
 - All user-facing output goes through the rich `console`; escape dynamic
   strings with `rich.markup.escape`.
 - Match the existing style: compact, type hints on signatures, docstrings
@@ -107,6 +133,9 @@ passthrough.
 ## Testing
 
 - `python3 -m py_compile mangaupscale.py` for syntax.
+- `.venv/bin/python test_mangaupscale.py` runs the behavior suite:
+  real upscales of tiny generated books through the actual cli. A few
+  minutes on a fast machine, more if the timing cache is cold.
 - Real runs need the model file and a sample cbz/cbr. Verify the output
   opens in the reader.
 
