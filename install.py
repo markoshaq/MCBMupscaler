@@ -89,10 +89,10 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def fetch_model():
+def fetch_model() -> bool:
     if MODEL.exists():
         if sha256(MODEL) == MODEL_SHA256:
-            return
+            return True
         print("model file is corrupt or truncated; downloading again")
         MODEL.unlink()
     MODEL.parent.mkdir(exist_ok=True)
@@ -104,9 +104,11 @@ def fetch_model():
         if sha256(Path(str(MODEL) + ".part")) != MODEL_SHA256:
             raise OSError("checksum mismatch")
         os.replace(str(MODEL) + ".part", MODEL)
+        return True
     except Exception as e:
         Path(str(MODEL) + ".part").unlink(missing_ok=True)
         print(f"model download failed ({e}); put it in models/ yourself")
+        return False
 
 
 def link_local():
@@ -167,14 +169,20 @@ def main():
             print("no pip in existing .venv; recreating it")
             shutil.rmtree(VENV, ignore_errors=True)
             run([sys.executable, "-m", "venv", VENV])
-    run([py, "-m", "pip", "install", "--upgrade", "pip"])
-    for step in torch_steps(vendors):
-        run([py, "-m"] + step)
-    run([py, "-m", "pip", "install", "-r", ROOT / "requirements.txt"])
-    fetch_model()
+    try:
+        run([py, "-m", "pip", "install", "--upgrade", "pip"])
+        for step in torch_steps(vendors):
+            run([py, "-m"] + step)
+        run([py, "-m", "pip", "install", "-r", ROOT / "requirements.txt"])
+    except subprocess.CalledProcessError:
+        sys.exit("install failed; see the pip output above")
+    model_ok = fetch_model()
     link_local()
     self_check(py)
-    if os.name == "nt":
+    if not model_ok:
+        print("\ninstall incomplete: deps are in place but the model "
+              "did not download; put it in models/ and rerun install.py")
+    elif os.name == "nt":
         print(f"\ndone. run:  {ROOT / 'mcbmupscaler.bat'} book.cbz")
     else:
         print(f"\ndone. run:  {ROOT / 'mcbmupscaler'} book.cbz\n"
