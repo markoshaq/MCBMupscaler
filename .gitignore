@@ -3,6 +3,14 @@ __pycache__/
 models/
 *.cbz
 *.cbr
+*.cb7
+*.cbt
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+*.tgz
 *.partial
 *.staging/
 .DS_Store
