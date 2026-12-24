@@ -532,15 +532,23 @@ def collect_extracted_pages(tmp: str):
     fallback here; zip input keeps central-directory order instead."""
     root = Path(tmp)
     kids = [p for p in root.iterdir()]
-    if len(kids) == 1 and kids[0].is_dir() and kids[0].name != "__MACOSX":
+    if (len(kids) == 1 and kids[0].is_dir() and not kids[0].is_symlink()
+            and kids[0].name != "__MACOSX"):
         root = kids[0]  # extractor made a containing dir
+    # os.walk instead of rglob: pathlib followed directory symlinks
+    # before 3.13, which let an archive reach files outside tmp
+    found = []
+    for dirpath, _dirs, files in os.walk(root, followlinks=False):
+        for fn in files:
+            p = Path(dirpath) / fn
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if is_junk(rel):
+                continue
+            found.append((rel, p))
     pages, extra = [], []
-    for p in sorted(root.rglob("*"), key=lambda p: natkey(str(p.relative_to(root)))):
-        if not p.is_file() or p.is_symlink():
-            continue
-        rel = p.relative_to(root).as_posix()
-        if is_junk(rel):
-            continue
+    for rel, p in sorted(found, key=lambda t: natkey(t[0])):
         (pages if p.suffix.lower() in IMG_EXTS else extra).append((rel, p))
     return pages, extra
 

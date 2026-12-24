@@ -222,6 +222,25 @@ def main():
         r = run_worker("t.cbt", tmp, plan)
         check(r.returncode == 0 and len(entries(tmp / "t.4x.cbz")) == 1,
               "tar: cbt input upscales")
+
+        # a symlinked dir in the archive must not reach outside tmp
+        if os.name == "posix":
+            outside = tmp / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_text("do not leak")
+            with tarfile.open("evil.cbt", "w") as t:
+                info = tarfile.TarInfo("link")
+                info.type = tarfile.SYMTYPE
+                info.linkname = str(outside)
+                t.addfile(info)
+                data = jpg()
+                info = tarfile.TarInfo("page01.jpg")
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+            r = run_worker("evil.cbt", tmp, plan)
+            got = entries(tmp / "evil.4x.cbz") if r.returncode == 0 else []
+            check(r.returncode == 0 and got == ["page01.jpg"],
+                  "tar: archive symlinks cannot escape the extraction dir")
     else:
         print("SKIP: tar not on PATH")
 
