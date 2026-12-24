@@ -552,13 +552,68 @@ class JobError(Exception):
     """One input failed; a folder run reports it and moves to the next."""
 
 
-def output_complete(dst: str, want: int) -> bool:
-    """True when dst already holds a finished cbz for this source."""
+def completion_meta(dst) -> dict:
+    """The completion record a finished cbz carries in its comment,
+    or None. The entry count is checked so a truncated copy, a half-
+    written file or a re-zipped book does not pass with stale metadata."""
     try:
+        with zipfile.ZipFile(dst) as zf:
+            meta = json.loads(zf.comment)
+            if (isinstance(meta, dict) and meta.get("mu") == 1
+                    and meta.get("entries") == len(zf.infolist())):
+                return meta
+    except Exception:
+        pass
+    return {}
+
+
+def output_complete(dst: str, want: int, head: dict) -> bool:
+    """True when dst already holds a finished cbz for this source.
+
+    A finished zip carries its settings in the comment: entry counts
+    alone cannot tell a skipped page from a missing one, and cannot
+    tell a quality-95 output from the quality-80 rerun asked for.
+    Outputs written before the comment existed fall back to the count."""
+    try:
+        meta = completion_meta(dst)
+        if meta:
+            return all(meta.get(k) == v for k, v in head.items())
         with zipfile.ZipFile(dst) as zf:
             return len(zf.infolist()) == want
     except Exception:
         return False
+
+
+def settings_head(src, model_path, args) -> dict:
+    """The run identity that is knowable without opening the archive."""
+    return {"src": Path(src).name, "size": Path(src).stat().st_size,
+            "model": Path(model_path).name, "quality": args.quality,
+            "pages": args.pages, "margin": args.margin,
+            "jpeg_png": args.jpeg_png}
+
+
+def fast_complete(dst, src, model_path, args) -> bool:
+    """Completion check that never opens the input: the comment pins
+    the archive by name and size and the settings match, so the output
+    must have come from this exact run. Extraction formats cost a full
+    unpack just to count their pages, so skipping without one matters."""
+    if args.fresh or not Path(dst).exists() \
+            or Path(str(dst) + ".staging").exists():
+        return False
+    meta = completion_meta(dst)
+    if not meta:
+        return False
+    try:
+        head = settings_head(src, model_path, args)
+    except OSError:
+        return False
+    return all(meta.get(k) == v for k, v in head.items())
+
+
+def report_skip(src, pos=None):
+    prefix = f"[{pos}] " if pos else ""
+    console.print(f"[dim]{prefix}skip {escape(Path(src).name)}: "
+                  "output already complete[/]")
 
 
 def out_path(src, args) -> str:
@@ -616,12 +671,16 @@ def open_input(src, args):
     return zin, None, raw_pages, extra, read_page
 
 
+def close_input(zin, tmp):
+    if tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if zin is not None:
+        zin.close()
+
+
 def stage_head(src, n: int, model_path, args) -> dict:
     """What a staging dir must match before its pages are reused."""
-    return {"src": Path(src).name, "size": Path(src).stat().st_size, "n": n,
-            "model": Path(model_path).name, "quality": args.quality,
-            "pages": args.pages, "margin": args.margin,
-            "jpeg_png": args.jpeg_png}
+    return {**settings_head(src, model_path, args), "n": n}
 
 
 def staged_pages(stage_dir: Path, want: dict):
@@ -1042,17 +1101,73 @@ def supervise(src, args, plan, pos=None) -> int:
     return 1
 
 
-def run(src, args):
-    global _model_desc
+def build_output(dst: str, stage_dir: Path, staged: list, extra: list,
+                 extracted: bool, zin, pwd, head: dict, data_bytes: int):
+    """Assemble the final cbz from the staged pages in one pass.
+
+    Pages are ZIP_STORED: they are already jpeg or png, deflate only
+    slows readers down. The zip comment records the run settings, so
+    output_complete() can tell a finished book from a lookalike even
+    when some pages never made it in as files. Written to a .partial
+    file and renamed, so a crash never leaves a truncated cbz."""
+    free_b = shutil.disk_usage(Path(dst).parent).free
+    if free_b < data_bytes:
+        die(f"not enough disk for output "
+            f"({data_bytes / 1e9:.1f} GB staged)", EXIT_DISK)
+    tmp_dst = dst + ".partial"
+    seen = set()
+    renamed = []
+
+    def unique(nm):
+        # two pages or extras can share a name; later copies get a ~
+        orig = nm
+        while nm in seen:
+            pp = PurePosixPath(nm)
+            nm = str(pp.with_name(pp.stem + "~" + pp.suffix))
+        seen.add(nm)
+        if nm != orig:
+            renamed.append(f"{orig}->{nm}")
+        return nm
+
+    try:
+        with zipfile.ZipFile(tmp_dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for name, ref in extra:
+                arc = unique(name)
+                if extracted:
+                    zout.write(str(ref), arc)
+                else:
+                    with zin.open(ref, pwd=pwd) as sf, \
+                            zout.open(arc, "w") as df:
+                        shutil.copyfileobj(sf, df, 1024 * 1024)
+            written = 0
+            for e in staged:
+                # an unreadable page is recorded with no file and does
+                # not exist in the output either; the comment's entry
+                # count is what proves nothing else is missing
+                if not e["file"]:
+                    continue
+                zout.write(str(stage_dir / e["file"]), unique(e["arc"]),
+                           compress_type=zipfile.ZIP_STORED)
+                written += 1
+            entries = len(extra) + written
+            zout.comment = json.dumps(
+                {"mu": 1, "entries": entries, **head}).encode()
+        os.replace(tmp_dst, dst)
+    except BaseException:
+        Path(tmp_dst).unlink(missing_ok=True)
+        raise
+    if renamed:
+        console.print(f"[dim]renamed duplicate entries: "
+                      f"{escape(', '.join(renamed))}[/]")
+
+
+def run(src, args, pos=None):
     tmp = None
     zin = None
 
     def bail(msg):
         # drop whatever this input opened, then let the queue skip it
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if zin is not None:
-            zin.close()
+        close_input(zin, tmp)
         raise JobError(msg)
 
     model_path = Path(args.model).expanduser() if args.model else MODEL_DIR / MODEL_FILE
@@ -1064,6 +1179,12 @@ def run(src, args):
         bail(f"output directory does not exist: {Path(dst).parent}")
 
     stage_dir = Path(str(dst) + ".staging")
+
+    # proven complete without even opening the input; extraction formats
+    # cost a full unpack otherwise
+    if fast_complete(dst, src, model_path, args):
+        report_skip(src, pos)
+        return
 
     pwd = args.password.encode() if args.password else None
 
@@ -1079,28 +1200,27 @@ def run(src, args):
     if not n:
         bail("no images found in input")
 
-    # a finished cbz from an earlier run makes this input a no-op; entry
-    # count is checked so --pages output never counts as the full book
+    head = stage_head(src, n, model_path, args)
+
+    # the full check: outputs written before completion metadata existed
+    # only match on entry count
     if (Path(dst).exists() and not stage_dir.exists() and not args.fresh
-            and output_complete(dst, len(extra) + n)):
-        console.print(f"[dim]skip {escape(Path(src).name)}: "
-                      "output already complete[/]")
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if zin is not None:
-            zin.close()
+            and output_complete(dst, len(extra) + n, head)):
+        report_skip(src, pos)
+        close_input(zin, tmp)
         return
 
-    console.print(
-        f"\n[bold]{escape(Path(src).name)}[/] -> [cyan]4x detail[/] -> {escape(Path(dst).name)}")
+    prefix = f"[dim][{pos}][/] " if pos else ""
+    console.print(f"{prefix}[bold]{escape(Path(src).name)}[/] -> "
+                  f"[cyan]4x detail[/] -> {escape(Path(dst).name)}")
     free_gb = shutil.disk_usage(Path(dst).parent).free / 1e9
-    if free_gb < Path(src).stat().st_size / 1e9 * 2:
-        console.print(f"[yellow]warning: only {free_gb:.0f} GB free on {Path(dst).parent}[/]")
+    if free_gb < Path(src).stat().st_size / 1e9 * OUT_RATIO:
+        console.print(f"[yellow]warning: only {free_gb:.0f} GB free "
+                      f"on {escape(str(Path(dst).parent))}[/]")
 
     # Staged output: pages land as files in dst.staging while the cbz is
     # assembled at the end, so a crash leaves resumable progress behind.
     manifest_path = stage_dir / "manifest.jsonl"
-    head = stage_head(src, n, model_path, args)
     manifest_pages, diff = staged_pages(stage_dir, head) \
         if stage_dir.exists() and not args.fresh else ([], [])
     if diff:
@@ -1115,23 +1235,27 @@ def run(src, args):
     # only the pages still to do get sniffed; staged ones are already paid for
     sizes = {i: s for i, s in enumerate(
         sniff_pages(pages[start_idx:], extracted, zin, pwd), start_idx)}
-    staged_bytes = [sum((stage_dir / e["file"]).stat().st_size
-                        for e in manifest_pages if e["file"])]
+    staged_bytes = sum((stage_dir / e["file"]).stat().st_size
+                       for e in manifest_pages if e["file"])
 
     px_left = sum(w * h for w, h in sizes.values())
-    work_calls = sum(tile_calls(s) for s in sizes.values())
 
     if args.dry_run:  # returns before anything on disk is touched
-        console.print(f"[dim]dry run: {n - start_idx} pages to go, "
-                      f"{px_left / 1e6:.0f} MP, {work_calls} model calls, "
-                      f"output {escape(dst)}[/]")
+        left = n - start_idx
+        eta = ""
+        # a cached timing makes the estimate free; probing for a dry
+        # run would defeat the point, so a miss means no estimate
+        plan = load_bench_cache(bench_key(model_path, args))
+        if plan:
+            sec = sum(tile_calls(s, plan["bs"], plan.get("tile", TILE))
+                      for s in sizes.values()) * plan["sec"]
+            eta = f", {fmt_eta(sec)} estimated"
+        console.print(f"[dim]dry run: {left} page{'s' if left != 1 else ''} "
+                      f"to go, output {escape(dst)}{eta}[/]")
         if not model_path.exists():
             console.print(f"[yellow]warning: model file missing: "
                           f"{escape(str(model_path))}[/]")
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if zin is not None:
-            zin.close()
+        close_input(zin, tmp)
         return
 
     if stage_dir.exists() and not manifest_pages:
@@ -1223,8 +1347,9 @@ def run(src, args):
         return name, staged
 
     def manifest_add(i, arc, staged):
+        nonlocal staged_bytes
         if staged:
-            staged_bytes[0] += (stage_dir / staged).stat().st_size
+            staged_bytes += (stage_dir / staged).stat().st_size
         e = {"i": i, "arc": arc, "file": staged}
         manifest_pages.append(e)
         with open(manifest_path, "a") as f:
@@ -1262,7 +1387,6 @@ def run(src, args):
 
     # Pages are staged as files, then zipped in one pass at the end. A
     # crash or cancel keeps dst.staging so rerunning resumes where it left off.
-    tmp_dst = dst + ".partial"
     try:
         if start_idx < n:
             prep_map[start_idx] = prep.submit(prepare, start_idx)
@@ -1384,55 +1508,8 @@ def run(src, args):
         staged = [e for e in manifest_pages if e["file"]]
         if not staged:
             raise JobError("no readable pages (encrypted archive? try --password)")
-
-        # One pass over the staged files builds the final archive; pages are
-        # ZIP_STORED so the output needs roughly the staged bytes again.
-        free_b = shutil.disk_usage(Path(dst).parent).free
-        if free_b < staged_bytes[0]:
-            die(f"not enough disk for output "
-                f"({staged_bytes[0] / 1e9:.1f} GB staged)", EXIT_DISK)
-        try:
-            with zipfile.ZipFile(tmp_dst, "w", zipfile.ZIP_DEFLATED) as zout:
-                seen = set()
-                renamed = []
-
-                def unique(nm):
-                    orig = nm
-                    while nm in seen:
-                        pp = PurePosixPath(nm)
-                        nm = str(pp.with_name(pp.stem + "~" + pp.suffix))
-                    seen.add(nm)
-                    if nm != orig:
-                        renamed.append(f"{orig}->{nm}")
-                    return nm
-
-                for name, ref in extra:
-                    arc = unique(name)
-                    if extracted:
-                        zout.write(str(ref), arc)
-                    else:
-                        with zin.open(ref, pwd=pwd) as sf, \
-                                zout.open(arc, "w") as df:
-                            shutil.copyfileobj(sf, df, 1024 * 1024)
-                for e in staged:
-                    zout.write(str(stage_dir / e["file"]), unique(e["arc"]),
-                               compress_type=zipfile.ZIP_STORED)
-            os.replace(tmp_dst, dst)
-            if renamed:
-                console.print(f"[dim]renamed duplicate entries: "
-                              f"{escape(', '.join(renamed))}[/]")
-            try:
-                with zipfile.ZipFile(dst) as zf:
-                    got = len(zf.infolist())
-                want = len(extra) + len(staged)
-                if got != want:
-                    console.print(
-                        f"[yellow]warning: output has {got} entries, expected {want}[/]")
-            except Exception:
-                pass
-        except BaseException:
-            Path(tmp_dst).unlink(missing_ok=True)
-            raise
+        build_output(dst, stage_dir, staged, extra, extracted, zin, pwd,
+                     head, staged_bytes)
         shutil.rmtree(stage_dir, ignore_errors=True)
     except KeyboardInterrupt:
         drain(0)  # the encode in flight is a finished page; record it
@@ -1440,19 +1517,21 @@ def run(src, args):
     finally:
         prep.shutdown(wait=True)
         pool.shutdown(wait=True)
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if zin is not None:
-            zin.close()
+        close_input(zin, tmp)
 
     size_mb = Path(dst).stat().st_size / 1e6
+    mb = f"{size_mb:.1f}" if size_mb < 10 else f"{size_mb:.0f}"
+    took = time.monotonic() - t0
+    took = f"{took:.0f}s" if took < 90 else fmt_clock(took)
     console.print(f"\n[bold green]Done[/]  {escape(dst)}  "
-                  f"({time.monotonic() - t0:.0f}s, {n} pages, {size_mb:.0f} MB)")
+                  f"({took}, {n} page{'s' if n != 1 else ''}, {mb} MB)")
 
 
-def probe(src, args, model_path, batch: int = BATCH, tile: int = TILE):
+def scan_input(src, args, model_path, batch: int = BATCH, tile: int = TILE):
     """Remaining model work for one input, for the folder ETA.
     Returns (tile calls, pages left, already done)."""
+    if fast_complete(out_path(src, args), src, model_path, args):
+        return 0, 0, True
     zin, tmp, raw_pages, extra, _ = open_input(src, args)
     try:
         dst = out_path(src, args)
@@ -1463,11 +1542,11 @@ def probe(src, args, model_path, batch: int = BATCH, tile: int = TILE):
         n = len(pages)
         if not n:
             raise JobError("no images found in input")
+        head = stage_head(src, n, model_path, args)
         if (Path(dst).exists() and not stage_dir.exists() and not args.fresh
-                and output_complete(dst, len(extra) + n)):
+                and output_complete(dst, len(extra) + n, head)):
             return 0, 0, True
-        kept, diff = staged_pages(
-            stage_dir, stage_head(src, n, model_path, args)) \
+        kept, diff = staged_pages(stage_dir, head) \
             if stage_dir.exists() and not args.fresh else ([], [])
         if diff:
             raise JobError("staged progress has other settings")
