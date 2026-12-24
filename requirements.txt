@@ -1,3 +1,5 @@
+# pip fallback for `python mcbmupscaler.py`; keep in sync with the
+# PEP 723 dependency block at the top of mcbmupscaler.py
 torch>=2.1,<3
 spandrel>=0.4,<1
 pillow>=10,<13
