@@ -1,0 +1,10 @@
+#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -x "$here/.venv/bin/python" ]; then
+    exec "$here/.venv/bin/python" "$here/mcbmupscaler.py" "$@"
+fi
+if command -v uv >/dev/null 2>&1; then
+    exec uv run "$here/mcbmupscaler.py" "$@"
+fi
+echo "mcbmupscaler: no .venv and no uv found; run: python install.py" >&2
+exit 1

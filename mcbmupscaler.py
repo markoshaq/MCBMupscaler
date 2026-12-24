@@ -9,10 +9,11 @@
 #   "rich>=13,<15",
 # ]
 # ///
-"""Upscale every page in a comic archive with 4x IllustrationJaNai V3 detail.
+"""MCBMupscaler: upscale every page in a comic archive 4x with
+IllustrationJaNai V3 detail.
 
-  ./mangaupscale.py book.cbz
-  ./mangaupscale.py book.cbr -o out.cbz
+  ./mcbmupscaler.py book.cbz
+  ./mcbmupscaler.py book.cbr -o out.cbz
 
 Output is a .cbz next to the input unless -o is given. A throwaway probe
 times every device torch can see (each CUDA/ROCm gpu, Intel XPU, Apple
@@ -57,7 +58,7 @@ try:
     from rich.console import Console
     from rich.markup import escape
 except ImportError:
-    # ./mangaupscale.py uses the system python; deps live in uv's env,
+    # ./mcbmupscaler.py uses the system python; deps live in uv's env,
     # so hand the run over when they are missing
     uv = shutil.which("uv")
     if uv:
@@ -643,7 +644,7 @@ def open_input(src, args):
 
     pwd = args.password.encode() if args.password else None
     if extracted:
-        tmp = tempfile.mkdtemp(prefix="mangaupscale-")
+        tmp = tempfile.mkdtemp(prefix="mcbmupscaler-")
         try:
             extract_archive(src, tmp, args.password)
             raw_pages, extra = collect_extracted_pages(tmp)
@@ -830,12 +831,12 @@ def benchmark(desc, dev: torch.device, margin: int = MARGIN,
 
 def main():
     p = argparse.ArgumentParser(
-        prog="mangaupscale",
-        description="Upscale every page in a comic archive "
+        prog="mcbmupscaler",
+        description="MCBMupscaler: upscale every page in a comic archive "
                     "(4x IllustrationJaNai V3 detail)")
     p.add_argument("input", nargs="?",
                    help="input archive or folder of archives "
-                        "(.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz)")
+                        "(.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz/.tgz)")
     p.add_argument("-o", "--output", help="output .cbz path")
     p.add_argument("--model", help="model file (default: the IllustrationJaNai "
                                    "V3 detail model in models/)")
@@ -904,7 +905,7 @@ def main():
         if not Path(src).exists() and Path(src.lstrip("-")).exists():
             src = src.lstrip("-")
     elif not args.password:
-        args.password = os.environ.get("MANGAUPSCALE_PWD")
+        args.password = os.environ.get("MCBMUPSCALER_PWD")
     if not Path(src).exists():
         die(f"no such file: {src}")
 
@@ -943,7 +944,7 @@ def main():
 
     if args.worker:
         try:
-            sys.exit(attempt(src, os.environ.get("MU_QUEUE")))
+            sys.exit(attempt(src, os.environ.get("MCBMUPSCALER_QUEUE")))
         except Restart:
             sys.exit(EXIT_RESTART)
 
@@ -1020,7 +1021,7 @@ def bench_cache_path() -> Path:
     else:
         root = Path(os.environ.get("XDG_CACHE_HOME")
                     or Path.home() / ".cache")
-    return root / "mangaupscale" / "bench.json"
+    return root / "mcbmupscaler" / "bench.json"
 
 
 def bench_key(model_path, args) -> str:
@@ -1114,9 +1115,9 @@ def supervise(src, args, plan, pos=None) -> int:
     # the queue position it prints in its header
     env = dict(os.environ)
     if args.password:
-        env["MANGAUPSCALE_PWD"] = args.password
+        env["MCBMUPSCALER_PWD"] = args.password
     if pos:
-        env["MU_QUEUE"] = pos
+        env["MCBMUPSCALER_QUEUE"] = pos
     while restarts < MAX_RESTARTS:
         before = staged_count(src, args)
         proc = subprocess.Popen(

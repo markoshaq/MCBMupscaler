@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Behavior tests: real upscales on tiny generated books.
 
-  .venv/bin/python test_mangaupscale.py
+  .venv/bin/python test_mcbmupscaler.py
 
 Everything runs through the real cli. Pages are tiny so a suite pass
 takes minutes, not hours; the device probe is paid once per machine
@@ -22,7 +22,7 @@ from pathlib import Path
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent
-MU = ROOT / "mangaupscale.py"
+CLI = ROOT / "mcbmupscaler.py"
 PY = sys.executable
 
 passed, failed = [], []
@@ -61,7 +61,7 @@ def png(w=160, h=240):
 
 
 def run_cli(args, cwd, timeout=600):
-    return subprocess.run([PY, str(MU), *args], cwd=cwd,
+    return subprocess.run([PY, str(CLI), *args], cwd=cwd,
                           capture_output=True, text=True, timeout=timeout)
 
 
@@ -86,7 +86,7 @@ def comment(path):
 
 
 def main():
-    tmp = Path(tempfile.mkdtemp(prefix="mangaupscale-test-"))
+    tmp = Path(tempfile.mkdtemp(prefix="mcbmupscaler-test-"))
     os.chdir(tmp)
     print(f"test dir: {tmp}")
     plan = get_plan(tmp)
@@ -140,7 +140,7 @@ def main():
     make_cbz("big.cbz", [(f"page{i:02d}.jpg", jpg()) for i in range(1, 5)],
              xml=False)
     proc = subprocess.Popen(
-        [PY, str(MU), "--worker", "--quiet",
+        [PY, str(CLI), "--worker", "--quiet",
          f"--plan={json.dumps(plan)}", "--", "big.cbz"],
         cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     manifest = tmp / "big.4x.cbz.staging" / "manifest.jsonl"
@@ -160,7 +160,7 @@ def main():
     # --- staging with other settings is never discarded silently
     (tmp / "big.4x.cbz").unlink()
     proc = subprocess.Popen(
-        [PY, str(MU), "--worker", "--quiet",
+        [PY, str(CLI), "--worker", "--quiet",
          f"--plan={json.dumps(plan)}", "--", "big.cbz"],
         cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     deadline = time.monotonic() + 120

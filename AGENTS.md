@@ -2,9 +2,9 @@
 
 ## What this is
 
-`mangaupscale.py`: a single-file CLI that upscales every page of a comic
-archive (.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz) 4x with the
-IllustrationJaNai V3 detail model through spandrel.
+MCBMupscaler is a single-file CLI in `mcbmupscaler.py` that upscales
+every page of a comic archive (.cbz/.zip/.cbr/.rar/.cb7/.7z/.cbt/.tar/.gz/.tgz)
+4x with the IllustrationJaNai V3 detail model through spandrel.
 Runs on CUDA (NVIDIA or AMD ROCm), Intel XPU, Apple Silicon (MPS),
 DirectML (torch-directml, optional: any gpu on Windows), or CPU.
 Companion project to the
@@ -15,12 +15,12 @@ MCBMreader comic reader.
 ```bash
 cd /Users/marko/MCBMupscaler
 python install.py          # once: venv, gpu torch, model, launcher
-./mangaupscale book.cbz
-./mangaupscale ./folder/   # every archive inside, in name order
+./mcbmupscaler book.cbz
+./mcbmupscaler ./folder/   # every archive inside, in name order
 ```
 
-Or without install.py: `uv run mangaupscale.py book.cbz`, or
-`pip install -r requirements.txt` then `python mangaupscale.py book.cbz`.
+Or without install.py: `uv run mcbmupscaler.py book.cbz`, or
+`pip install -r requirements.txt` then `python mcbmupscaler.py book.cbz`.
 
 The model file must sit in `models/` (gitignored):
 `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
@@ -32,12 +32,12 @@ flag passthrough.
 
 ## Files
 
-- `mangaupscale.py` - everything: arg parsing, archive in/out, staged
+- `mcbmupscaler.py` - everything: arg parsing, archive in/out, staged
   tiled GPU upscale, rich progress display
 - `install.py` - stdlib-only setup: venv, gpu-vendor detection (sysfs
   on linux, WMI on windows), per-vendor torch build, model download,
   `~/.local/bin` launcher, device probe
-- `mangaupscale` / `mangaupscale.bat` - launchers: .venv python if
+- `mcbmupscaler` / `mcbmupscaler.bat` - launchers: .venv python if
   install.py ran, else `uv run`
 - `requirements.txt` - pip fallback deps; the script also carries PEP 723
   inline metadata so `uv run` resolves deps without a project file
@@ -124,7 +124,7 @@ flag passthrough.
 
 - Python 3.9+. Stdlib plus torch, spandrel, pillow, numpy, rich. No other
   deps.
-- Keep it one file: `uv run mangaupscale.py` depends on the PEP 723
+- Keep it one file: `uv run mcbmupscaler.py` depends on the PEP 723
   inline metadata, and single-file distribution is a feature. Organize
   with sections inside the file instead of splitting.
 - All user-facing output goes through the rich `console`; escape dynamic
@@ -134,8 +134,8 @@ flag passthrough.
 
 ## Testing
 
-- `python3 -m py_compile mangaupscale.py` for syntax.
-- `.venv/bin/python test_mangaupscale.py` runs the behavior suite:
+- `python3 -m py_compile mcbmupscaler.py` for syntax.
+- `.venv/bin/python test_mcbmupscaler.py` runs the behavior suite:
   real upscales of tiny generated books through the actual cli. A few
   minutes on a fast machine, more if the timing cache is cold.
 - Real runs need the model file and a sample cbz/cbr. Verify the output
@@ -155,7 +155,7 @@ No AI slop. Specifically:
 
 ## Git
 
-- Repo: `github.com/markoshaq/mangaupscale` (private).
+- Repo: `github.com/markoshaq/MCBMupscaler` (private).
 - Commits happen automatically when work is done (see global rules); never push, tag, or open PRs unless explicitly asked.
 - Commit messages: Conventional Commits (`<type>: imperative subject`, lowercase after the colon, ~72 chars; types feat/fix/refactor/docs/test/chore/ci/perf, no scope, body only for the why; version bumps `chore: release X.Y.Z`). No trailers, no boilerplate.
 - NEVER add AI attribution: no "Generated with", "Co-Authored-By", tool or model names, or bot identities in commits, tags, PRs, or code comments.

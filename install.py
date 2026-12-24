@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set up mangaupscale: venv, the right torch build for the gpu,
+"""Set up MCBMupscaler: venv, the right torch build for the gpu,
 the model file, a ~/.local/bin launcher, and a device probe.
 
   python install.py
@@ -21,7 +21,7 @@ MODEL = ROOT / "models" / "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safeten
 MODEL_URL = ("https://huggingface.co/easygoing0114/AI_upscalers"
              "/resolve/main/" + MODEL.name)
 MODEL_SHA256 = "87badd2462ec4fe9a4d6a1e971d27cabb17540961ac588a534a7f6e0b9e135cd"
-ROCM = os.environ.get("MANGAUPSCALE_ROCM", "rocm6.4")
+ROCM = os.environ.get("MCBMUPSCALER_ROCM", "rocm6.4")
 
 
 def venv_python() -> Path:
@@ -110,20 +110,20 @@ def fetch_model():
 
 
 def link_local():
-    """~/.local/bin/mangaupscale as a wrapper with absolute paths."""
+    """~/.local/bin/mcbmupscaler as a wrapper with absolute paths."""
     if os.name == "nt":
         return
     bindir = Path.home() / ".local" / "bin"
     try:
         bindir.mkdir(parents=True, exist_ok=True)
-        tgt = bindir / "mangaupscale"
+        tgt = bindir / "mcbmupscaler"
         tgt.write_text(
             "#!/bin/sh\n"
-            f'exec "{venv_python()}" "{ROOT / "mangaupscale.py"}" "$@"\n')
+            f'exec "{venv_python()}" "{ROOT / "mcbmupscaler.py"}" "$@"\n')
         tgt.chmod(0o755)
         if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
             print(f"note: {bindir} is not on PATH; add it or call "
-                  f"{ROOT / 'mangaupscale'} directly")
+                  f"{ROOT / 'mcbmupscaler'} directly")
     except OSError:
         pass
 
@@ -137,7 +137,7 @@ def self_check(py: Path):
     print("timing devices (a few minutes, once; the result is cached)...",
           flush=True)
     out = subprocess.run(
-        [str(py), str(ROOT / "mangaupscale.py"), "--bench"],
+        [str(py), str(ROOT / "mcbmupscaler.py"), "--bench"],
         stdout=subprocess.PIPE, text=True).stdout
     try:
         plan = json.loads(out.splitlines()[-1])
@@ -174,8 +174,12 @@ def main():
     fetch_model()
     link_local()
     self_check(py)
-    print(f"\ndone. run:  mangaupscale book.cbz\n"
-          f"or:         {ROOT / 'mangaupscale'} book.cbz")
+    if os.name == "nt":
+        print(f"\ndone. run:  {ROOT / 'mcbmupscaler.bat'} book.cbz")
+    else:
+        print(f"\ndone. run:  {ROOT / 'mcbmupscaler'} book.cbz\n"
+              "or:         mcbmupscaler book.cbz "
+              "(when ~/.local/bin is on PATH)")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# mangaupscale
+# MCBMupscaler
 
 Point it at a comic archive and get every page back 4x sharper:
 .cbz, .zip, .cbr, .rar, .cb7, .7z, .cbt, .tar, .gz. Uses the
@@ -8,8 +8,8 @@ NVIDIA/ROCm CUDA, Intel XPU, Apple Silicon (MPS), DirectML, or CPU.
 ## Install
 
 ```
-git clone https://github.com/markoshaq/mangaupscale
-cd mangaupscale
+git clone https://github.com/markoshaq/MCBMupscaler
+cd MCBMupscaler
 python install.py
 ```
 
@@ -17,30 +17,30 @@ Needs Python 3.9+. The installer creates `.venv`, detects your gpu
 and installs the right torch build (PyPI cuda wheels for NVIDIA,
 ROCm wheels for AMD on Linux, torch-directml for other Windows
 gpus), downloads the model into `models/` and verifies its checksum,
-puts a `mangaupscale` launcher in `~/.local/bin`, and times your
+puts a `mcbmupscaler` launcher in `~/.local/bin`, and times your
 hardware once so you see what it picked.
 
 ## Run it
 
 ```
-mangaupscale book.cbz
+mcbmupscaler book.cbz
 ```
 
-Or from the repo: `./mangaupscale book.cbz` on macOS/Linux,
-`mangaupscale.bat book.cbz` on Windows, `uv run mangaupscale.py
+Or from the repo: `./mcbmupscaler book.cbz` on macOS/Linux,
+`mcbmupscaler.bat book.cbz` on Windows, `uv run mcbmupscaler.py
 book.cbz` anywhere uv is installed. Output lands next to the input
 as `book.4x.cbz`; `-o out.cbz` picks the name and `--model` points at
 other spandrel models.
 
 The first run on a machine times every device torch sees plus a batch
 and tile sweep, which takes minutes on slow hardware. The result is
-cached in the user cache dir (`~/Library/Caches/mangaupscale` on
-macOS, `~/.cache/mangaupscale` on Linux, `%LOCALAPPDATA%\mangaupscale`
+cached in the user cache dir (`~/Library/Caches/mcbmupscaler` on
+macOS, `~/.cache/mcbmupscaler` on Linux, `%LOCALAPPDATA%\mcbmupscaler`
 on Windows) and reused until torch, the model or the margin changes.
 A removed gpu heals itself (the worker notices and re-times); a new
 one waits for `--reprobe`.
 
-A folder works too: `mangaupscale ./manga/` upscales every archive
+A folder works too: `mcbmupscaler ./manga/` upscales every archive
 inside in name order and prints a time estimate for the whole queue
 first. A bad file is reported and skipped; finished `.4x.cbz` outputs
 are detected and skipped on rerun, so the same command doubles as the
@@ -105,7 +105,7 @@ them at different folders.
   an extra step: ROCm torch on Linux
   (`pip install torch --index-url https://download.pytorch.org/whl/rocm6.4`),
   `torch-directml` on Windows (it pins an older torch; that is fine).
-  `MANGAUPSCALE_ROCM` overrides the ROCm index in install.py.
+  `MCBMUPSCALER_ROCM` overrides the ROCm index in install.py.
 - The model lives in `models/` (gitignored). install.py fetches it;
   by hand, it is `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
   from OpenModelDB or HuggingFace.
