@@ -137,7 +137,10 @@ flag passthrough.
 - `python3 -m py_compile mcbmupscaler.py` for syntax.
 - `.venv/bin/python test_mcbmupscaler.py` runs the behavior suite:
   real upscales of tiny generated books through the actual cli. A few
-  minutes on a fast machine, more if the timing cache is cold.
+  minutes on a fast machine, more if the timing cache is cold. On CI
+  (`CI` env set) the suite seeds the bench cache with a fixed cpu plan
+  instead of paying the real probe, which can exceed the subprocess
+  timeout on a shared runner.
 - Real runs need the model file and a sample cbz/cbr. Verify the output
   opens in the reader.
 

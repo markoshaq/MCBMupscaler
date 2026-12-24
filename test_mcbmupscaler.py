@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import zipfile
 from pathlib import Path
 
@@ -70,7 +71,23 @@ def run_worker(book, cwd, plan, extra=(), timeout=600):
                     *extra, "--", book], cwd, timeout)
 
 
+def seed_bench_cache():
+    """CI runners are shared cpu boxes where the real probe can run past
+    the subprocess timeout. The suite only needs a working plan, not the
+    fastest one, so hand --bench and tune_once() a fixed cpu plan through
+    the same cache file the probe writes."""
+    sys.path.insert(0, str(ROOT))
+    import mcbmupscaler as mc
+    args = types.SimpleNamespace(device="auto", margin=mc.MARGIN)
+    mc.save_bench_cache(
+        mc.bench_key(mc.MODEL_DIR / mc.MODEL_FILE, args),
+        {"dev": "cpu", "bs": 1, "tile": mc.TILE, "sec": 1.0,
+         "fp16": False})
+
+
 def get_plan(cwd):
+    if os.environ.get("CI"):
+        seed_bench_cache()
     out = run_cli(["--bench"], cwd)
     if out.returncode != 0 or not out.stdout.strip():
         print(out.stderr[-4000:])
